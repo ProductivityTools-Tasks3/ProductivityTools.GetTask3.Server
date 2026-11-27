@@ -70,6 +70,13 @@ namespace ProductivityTools.GetTask3.Infrastructure
             modelBuilder.Entity<Element>(entity =>
             {
                 entity.HasKey(e => e.ElementId);
+                entity.Property(e => e.Name).HasMaxLength(250);
+                entity.Property(e => e.ExternalId).HasMaxLength(128);
+                entity.Property(e => e.SourceUrl).HasMaxLength(500);
+                entity.HasIndex(e => e.ExternalId)
+                    .IsUnique()
+                    .HasDatabaseName("UX_Element_ExternalId")
+                    .HasFilter("[ExternalId] IS NOT NULL");
                 entity.Ignore(e => e.Elements);
                 entity.Ignore(x => x.Notifications);
                 // entity.Ignore(e => e.Tomato);

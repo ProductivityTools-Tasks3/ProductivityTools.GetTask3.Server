@@ -15,6 +15,8 @@ namespace ProductivityTools.GetTask3.Domain
 
         public string DetailsType { get; protected set; }
         public string InboxName { get; protected set; }
+        public string ExternalId { get; protected set; }
+        public string SourceUrl { get; protected set; }
         //pw:change it to Id  
         public int ElementId { get; protected set; }
         public int? ParentId { get; protected set; }
@@ -99,6 +101,12 @@ namespace ProductivityTools.GetTask3.Domain
         public void ClearInboxName()
         {
             this.InboxName = null;
+        }
+
+        public void SetExternalSource(string externalId, string sourceUrl)
+        {
+            this.ExternalId = externalId;
+            this.SourceUrl = sourceUrl;
         }
 
         public void Undone()

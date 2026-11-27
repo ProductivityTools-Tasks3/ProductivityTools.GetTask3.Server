@@ -3,6 +3,7 @@ using ProductivityTools.GetTask3.Contract;
 using ProductivityTools.GetTask3.Contract.Responses;
 using ProductivityTools.GetTask3.Domain;
 using ProductivityTools.GetTask3.Infrastructure;
+using ProductivityTools.GetTask3.Infrastructure.Objects;
 using ProductivityTools.GetTask3.Infrastructure.Repositories;
 using System;
 using System.Collections.Generic;
@@ -19,6 +20,7 @@ namespace ProductivityTools.GetTask3.App.Queries
         TomatoView GetTomato();
         int GetRootRequest(int elementId, string path, string userName);
         TomatoReportView GetTomatoReport(DateTime date);
+        List<InboxItem> GetInboxes(string userEmail);
     }
 
     public class TaskQueries : ITaskQueries
@@ -166,6 +168,11 @@ namespace ProductivityTools.GetTask3.App.Queries
             var result = new TomatoReportView();
             result.Tomatoes = _mapper.Map<List<Infrastructure.Tomato>, List<TomatoView>>(tomatoList);
             return result;
+        }
+
+        public List<InboxItem> GetInboxes(string userEmail)
+        {
+            return _taskRepository.GetInboxesForUser(userEmail);
         }
     }
 }

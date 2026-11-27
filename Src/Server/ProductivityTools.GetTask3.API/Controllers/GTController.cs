@@ -18,5 +18,17 @@ namespace ProductivityTools.GetTask3.API.Controllers
                 return email;
             }
         }
+
+        protected string TryGetUserEmail()
+        {
+            var user = HttpContext?.User;
+            if (user == null)
+            {
+                return null;
+            }
+
+            return user.FindFirst("http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress")?.Value
+                ?? user.FindFirst("email")?.Value;
+        }
     }
 }

@@ -15,6 +15,8 @@ namespace ProductivityTools.GetTask3.Infrastructure
         public string Details { get; set; }
         public string DetailsType { get; set; }
         public string InboxName { get; set; }
+        public string ExternalId { get; set; }
+        public string SourceUrl { get; set; }
         public int? ParentId { get; protected set; }
         public ElementType Type { get; protected set; }
         public Status Status { get; protected set; }

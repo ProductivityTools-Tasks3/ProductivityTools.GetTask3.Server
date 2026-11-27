@@ -6,11 +6,13 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using ProductivityTools.GetTask3.App.Commands;
+using ProductivityTools.GetTask3.App.Commands.Models;
 using ProductivityTools.GetTask3.App.Queries;
 using ProductivityTools.GetTask3.Contract;
 using ProductivityTools.GetTask3.Contract.Requests;
 using ProductivityTools.GetTask3.Contract.Responses;
 using ProductivityTools.GetTask3.CoreObjects;
+using ProductivityTools.GetTask3.Infrastructure.Objects;
 
 namespace ProductivityTools.GetTask3.API.Controllers
 {
@@ -260,6 +262,51 @@ namespace ProductivityTools.GetTask3.API.Controllers
         public void Save(UpdateRequest update)
         {
             Commands.Save(update.ParentId, update.ElementId, update.Name, update.Details, update.DetailsType, base.UserEmail);
+        }
+
+        [HttpGet]
+        [Route("Inboxes")]
+        [Authorize]
+        public ActionResult<List<InboxItem>> GetInboxes()
+        {
+            var userEmail = TryGetUserEmail();
+            if (string.IsNullOrWhiteSpace(userEmail))
+            {
+                return Unauthorized(new { code = "UNAUTHORIZED", message = "User email claim is missing." });
+            }
+
+            var inboxes = Queries.GetInboxes(userEmail);
+            return Ok(inboxes);
+        }
+
+        [HttpPost]
+        [Route("AddToInbox")]
+        [Authorize]
+        public IActionResult AddToInbox([FromBody] AddToInboxRequest request)
+        {
+            var userEmail = TryGetUserEmail();
+            if (string.IsNullOrWhiteSpace(userEmail))
+            {
+                return Unauthorized(new { code = "UNAUTHORIZED", message = "User email claim is missing." });
+            }
+
+            var result = Commands.AddToInbox(request, userEmail);
+            switch (result.Outcome)
+            {
+                case AddToInboxOutcome.Success:
+                    return Ok(result.Response);
+                case AddToInboxOutcome.InvalidRequest:
+                    return BadRequest(new { code = result.ErrorCode, message = result.ErrorMessage });
+                case AddToInboxOutcome.Forbidden:
+                    return StatusCode(StatusCodes.Status403Forbidden, new { code = result.ErrorCode, message = result.ErrorMessage });
+                case AddToInboxOutcome.InboxDeleted:
+                    return NotFound(new { code = result.ErrorCode, message = result.ErrorMessage });
+                case AddToInboxOutcome.InboxCleared:
+                case AddToInboxOutcome.ExternalIdConflict:
+                    return Conflict(new { code = result.ErrorCode, message = result.ErrorMessage });
+                default:
+                    return StatusCode(StatusCodes.Status500InternalServerError, new { code = "INTERNAL_ERROR", message = "Unexpected result." });
+            }
         }
     }
 }
