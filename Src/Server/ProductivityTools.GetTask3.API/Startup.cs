@@ -111,13 +111,11 @@ namespace ProductivityTools.GetTask3.API
                 app.UseHsts();
             }
 
-            app.UseAuthentication();
-            app.UseRouting();
-            app.UseAuthorization();
-
-
             //app.UseHttpsRedirection();
+            app.UseRouting();
             app.UseCors(MyAllowSpecificOrigins);
+            app.UseAuthentication();
+            app.UseAuthorization();
 
             //pw: signalR
             app.ConfigureSignalR();
