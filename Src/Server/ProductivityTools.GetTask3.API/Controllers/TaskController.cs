@@ -12,6 +12,7 @@ using ProductivityTools.GetTask3.Contract;
 using ProductivityTools.GetTask3.Contract.Requests;
 using ProductivityTools.GetTask3.Contract.Responses;
 using ProductivityTools.GetTask3.CoreObjects;
+using ProductivityTools.GetTask3.CoreObjects.Tomato;
 using ProductivityTools.GetTask3.Infrastructure.Objects;
 
 namespace ProductivityTools.GetTask3.API.Controllers
@@ -262,6 +263,44 @@ namespace ProductivityTools.GetTask3.API.Controllers
         public void Save(UpdateRequest update)
         {
             Commands.Save(update.ParentId, update.ElementId, update.Name, update.Details, update.DetailsType, base.UserEmail);
+        }
+
+        [HttpGet("{elementId:int}")]
+        [Authorize]
+        public IActionResult GetElement(int elementId)
+        {
+            var userEmail = TryGetUserEmail();
+            if (string.IsNullOrWhiteSpace(userEmail))
+            {
+                return Unauthorized(new { code = "UNAUTHORIZED", message = "User email claim is missing." });
+            }
+
+            if (elementId <= 0)
+            {
+                return NotFound(new { code = "NOT_FOUND", message = $"Element {elementId} was not found." });
+            }
+
+            var row = Queries.GetElementForUser(elementId, userEmail);
+            if (row == null)
+            {
+                return NotFound(new { code = "NOT_FOUND", message = $"Element {elementId} was not found." });
+            }
+
+            return Ok(new
+            {
+                elementId = row.ElementId,
+                parentId = row.ParentId,
+                name = row.Name,
+                details = row.Details,
+                detailsType = row.DetailsType,
+                inboxName = string.IsNullOrWhiteSpace(row.InboxName) ? null : row.InboxName.Trim(),
+                type = ((ElementType)row.Type).ToString(),
+                status = ((Status)row.Status).ToString(),
+                created = row.Created,
+                initialization = row.Initialization,
+                started = row.Started,
+                finished = row.Finished
+            });
         }
 
         [HttpGet]

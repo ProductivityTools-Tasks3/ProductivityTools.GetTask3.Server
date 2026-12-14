@@ -550,6 +550,104 @@ namespace ProductivityTools.GetTask3.Ifrastructure.Tests
         }
 
         [TestMethod]
+        public void GetElement_HappyPath_ReturnsOwnedElementWithExpectedFields()
+        {
+            var (context, _, controller, ids) = CreateTestHarness(UserA);
+            using (context)
+            {
+                var detailsJson = "[{\"type\":\"title\",\"children\":[{\"text\":\"Refreshed Task\"}]},{\"type\":\"p\",\"children\":[{\"text\":\"Updated via MCP\"}]}]";
+                var addResult = controller.AddToInbox(new AddToInboxRequest
+                {
+                    InboxElementId = ids.UserAInboxId,
+                    Name = "Refreshed Task",
+                    Details = detailsJson,
+                    DetailsType = "Slate"
+                }) as OkObjectResult;
+                Assert.IsNotNull(addResult);
+                var taskId = ((AddToInboxResponse)addResult.Value).ElementId;
+
+                var futureDate = new DateTime(2027, 4, 15, 9, 30, 0);
+                controller.Start(new StartRequest { ElementId = taskId });
+                controller.Delay(new DelayItemRequest { ElementId = taskId, InitializationDate = futureDate });
+
+                var taskActionResult = controller.GetElement(taskId) as OkObjectResult;
+                Assert.IsNotNull(taskActionResult);
+                Assert.AreEqual(StatusCodes.Status200OK, taskActionResult.StatusCode);
+
+                using (var doc = JsonDocument.Parse(JsonSerializer.Serialize(taskActionResult.Value)))
+                {
+                    var root = doc.RootElement;
+                    Assert.AreEqual(taskId, root.GetProperty("elementId").GetInt32());
+                    Assert.AreEqual(ids.UserAInboxId, root.GetProperty("parentId").GetInt32());
+                    Assert.AreEqual("Refreshed Task", root.GetProperty("name").GetString());
+                    Assert.AreEqual(detailsJson, root.GetProperty("details").GetString());
+                    Assert.AreEqual("Slate", root.GetProperty("detailsType").GetString());
+                    Assert.AreEqual(JsonValueKind.Null, root.GetProperty("inboxName").ValueKind);
+                    Assert.AreEqual("Task", root.GetProperty("type").GetString());
+                    Assert.AreEqual("InProgress", root.GetProperty("status").GetString());
+                    Assert.AreNotEqual(default(DateTime), root.GetProperty("created").GetDateTime());
+                    Assert.AreEqual(futureDate, root.GetProperty("initialization").GetDateTime());
+                    Assert.AreNotEqual(JsonValueKind.Null, root.GetProperty("started").ValueKind);
+                    Assert.AreEqual(JsonValueKind.Null, root.GetProperty("finished").ValueKind);
+                }
+
+                // Inbox bag returns trimmed inboxName and TaskBag type
+                var inboxActionResult = controller.GetElement(ids.UserAInboxId) as OkObjectResult;
+                Assert.IsNotNull(inboxActionResult);
+                using (var doc = JsonDocument.Parse(JsonSerializer.Serialize(inboxActionResult.Value)))
+                {
+                    var root = doc.RootElement;
+                    Assert.AreEqual(ids.UserAInboxId, root.GetProperty("elementId").GetInt32());
+                    Assert.AreEqual(ids.UserAMainBagId, root.GetProperty("parentId").GetInt32());
+                    Assert.AreEqual("iPawelPC", root.GetProperty("name").GetString());
+                    Assert.AreEqual("iPawelPC", root.GetProperty("inboxName").GetString());
+                    Assert.AreEqual("TaskBag", root.GetProperty("type").GetString());
+                    Assert.AreEqual("New", root.GetProperty("status").GetString());
+                }
+            }
+        }
+
+        [TestMethod]
+        public void GetElement_MissingDeletedOrOtherUser_Returns404NotFound()
+        {
+            var (context, _, controller, ids) = CreateTestHarness(UserA);
+            using (context)
+            {
+                var notFoundIds = new[]
+                {
+                    0,
+                    -5,
+                    999999,
+                    ids.UserADeletedInboxId,
+                    ids.UserAInboxUnderDeletedParentId,
+                    ids.UserBInboxId,
+                    ids.RootId
+                };
+
+                foreach (var id in notFoundIds)
+                {
+                    var result = controller.GetElement(id) as NotFoundObjectResult;
+                    Assert.IsNotNull(result, $"Expected 404 NotFound for elementId={id}");
+                    Assert.AreEqual(StatusCodes.Status404NotFound, result.StatusCode);
+                    Assert.AreEqual("NOT_FOUND", ExtractJsonStringProperty(result.Value, "code"));
+                }
+            }
+        }
+
+        [TestMethod]
+        public void GetElement_MissingEmailClaim_Returns401Unauthorized()
+        {
+            var (context, _, controller, ids) = CreateTestHarness(authenticatedEmail: null);
+            using (context)
+            {
+                var result = controller.GetElement(ids.UserAInboxId) as UnauthorizedObjectResult;
+                Assert.IsNotNull(result);
+                Assert.AreEqual(StatusCodes.Status401Unauthorized, result.StatusCode);
+                Assert.AreEqual("UNAUTHORIZED", ExtractJsonStringProperty(result.Value, "code"));
+            }
+        }
+
+        [TestMethod]
         public void MissingEmailClaim_Returns401UnauthorizedForInboxesAndAddToInbox()
         {
             var (context, _, controller, ids) = CreateTestHarness(authenticatedEmail: null);
