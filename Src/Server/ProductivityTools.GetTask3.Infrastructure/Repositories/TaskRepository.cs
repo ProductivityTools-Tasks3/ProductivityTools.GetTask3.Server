@@ -8,6 +8,7 @@ using ProductivityTools.GetTask3.Infrastructure.Objects;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
 
 namespace ProductivityTools.GetTask3.Infrastructure.Repositories
@@ -25,8 +26,11 @@ namespace ProductivityTools.GetTask3.Infrastructure.Repositories
         List<Element> GetTaskBags(int? rootId);
         List<InboxItem> GetInboxesForUser(string userEmail);
         ElementOwnershipCheck CheckOwnership(int elementId, string userEmail);
+        List<ElementAncestorRow> GetAncestors(int elementId);
         Infrastructure.Element GetUserRootNoTracking(string userEmail);
-        List<UserElementRow> GetAllNonDeletedElementsForUser(string userEmail);
+        List<ElementMetadataRow> GetTreeElementsForUser(string userEmail, int? rootElementId, bool includeFinishedToday, bool includeDelayed, DateTime todayStart, DateTime tomorrowStart, DateTime endOfToday);
+        List<ElementMetadataRow> GetLast7DaysStatsElementsForUser(string userEmail, int? rootElementId, DateTime cutoffInclusiveStart);
+        IEnumerable<ElementSearchRow> EnumerateSearchElementsForUser(string userEmail, int? rootElementId, bool includeFinished);
         UserElementRow GetElementWithPathForUser(int elementId, string userEmail);
         bool IsSelfOrDescendant(int candidateDescendantId, int ancestorId);
         Infrastructure.Element GetByIdNoTracking(int elementId);
@@ -438,32 +442,144 @@ SELECT
                 string.Equals(u.Name, userEmail, StringComparison.OrdinalIgnoreCase));
         }
 
-        public IQueryable<UserElementRow> BuildUserElementsSqlQuery(string userEmail)
+        private const string UserRootAnchorSql = @"
+    INNER JOIN [gt].[Element] r ON u.ParentId = r.ElementId
+    WHERE u.[Name] = {0}
+      AND u.[Type] = 4
+      AND u.[Status] <> 40
+      AND r.ParentId IS NULL";
+
+        private const string ElementRootAnchorSql = @"
+    WHERE u.ElementId = {0}
+      AND u.[Status] <> 40";
+
+        public IQueryable<ElementAncestorRow> BuildAncestorsSqlQuery(int elementId)
         {
-            return _taskContext.Database.SqlQuery<UserElementRow>($@"
+            return _taskContext.Database.SqlQuery<ElementAncestorRow>($@"
+WITH Ancestors AS (
+    SELECT
+        ElementId,
+        ParentId,
+        ISNULL([Name], N'') AS [Name],
+        [Type],
+        [Status],
+        0 AS Depth
+    FROM [gt].[Element]
+    WHERE ElementId = {elementId}
+
+    UNION ALL
+
+    SELECT
+        p.ElementId,
+        p.ParentId,
+        ISNULL(p.[Name], N'') AS [Name],
+        p.[Type],
+        p.[Status],
+        a.Depth + 1 AS Depth
+    FROM [gt].[Element] p
+    INNER JOIN Ancestors a ON p.ElementId = a.ParentId
+)
+SELECT ElementId, ParentId, [Name], [Type], [Status], Depth
+FROM Ancestors
+ORDER BY Depth");
+        }
+
+        public List<ElementAncestorRow> GetAncestors(int elementId)
+        {
+            if (elementId <= 0)
+            {
+                return new List<ElementAncestorRow>();
+            }
+
+            if (_taskContext.Database.IsRelational())
+            {
+                return BuildAncestorsSqlQuery(elementId).AsEnumerable().ToList();
+            }
+
+            var byId = _taskContext.Element.AsNoTracking().ToDictionary(e => e.ElementId);
+            var ancestors = new List<ElementAncestorRow>();
+            var visited = new HashSet<int>();
+            int? currentId = elementId;
+            int depth = 0;
+
+            while (currentId.HasValue && visited.Add(currentId.Value) && byId.TryGetValue(currentId.Value, out var node))
+            {
+                ancestors.Add(new ElementAncestorRow
+                {
+                    ElementId = node.ElementId,
+                    ParentId = node.ParentId,
+                    Name = node.Name ?? string.Empty,
+                    Type = (int)node.Type,
+                    Status = (int)node.Status,
+                    Depth = depth++
+                });
+                currentId = node.ParentId;
+            }
+
+            return ancestors;
+        }
+
+        public IQueryable<ElementMetadataRow> BuildTreeElementsSqlQuery(
+            string userEmail,
+            int? rootElementId,
+            bool includeFinishedToday,
+            bool includeDelayed,
+            DateTime todayStart,
+            DateTime tomorrowStart,
+            DateTime endOfToday)
+        {
+            string anchorClause = rootElementId.HasValue ? ElementRootAnchorSql : UserRootAnchorSql;
+            object anchorArg = rootElementId.HasValue ? (object)rootElementId.Value : userEmail;
+
+            string childFilterClause;
+            object[] args;
+
+            if (includeFinishedToday && !includeDelayed)
+            {
+                childFilterClause = @"
+      AND (
+          (c.[Status] <> 30 AND (c.[Initialization] IS NULL OR c.[Initialization] <= {1}))
+          OR (c.[Status] = 30 AND c.[Finished] >= {2} AND c.[Finished] < {3})
+      )";
+                args = new[] { anchorArg, endOfToday, todayStart, tomorrowStart };
+            }
+            else if (includeFinishedToday && includeDelayed)
+            {
+                childFilterClause = @"
+      AND (
+          c.[Status] <> 30
+          OR (c.[Finished] >= {1} AND c.[Finished] < {2})
+      )";
+                args = new[] { anchorArg, todayStart, tomorrowStart };
+            }
+            else if (!includeFinishedToday && !includeDelayed)
+            {
+                childFilterClause = @"
+      AND c.[Status] <> 30
+      AND (c.[Initialization] IS NULL OR c.[Initialization] <= {1})";
+                args = new[] { anchorArg, endOfToday };
+            }
+            else
+            {
+                childFilterClause = @"
+      AND c.[Status] <> 30";
+                args = new[] { anchorArg };
+            }
+
+            var sql = $@"
 WITH UserTree AS (
     SELECT
         u.ElementId,
         u.ParentId,
         ISNULL(u.[Name], N'') AS [Name],
-        u.Details,
-        u.DetailsType,
         u.InboxName,
-        u.ExternalId,
-        u.SourceUrl,
         u.[Type],
         u.[Status],
         u.Created,
         u.Initialization,
         u.Started,
-        u.Finished,
-        CAST(N'' AS NVARCHAR(MAX)) AS [Path]
-    FROM [gt].[Element] u
-    INNER JOIN [gt].[Element] r ON u.ParentId = r.ElementId
-    WHERE u.[Name] = {userEmail}
-      AND u.[Type] = 4
-      AND u.[Status] <> 40
-      AND r.ParentId IS NULL
+        u.Finished
+    FROM [gt].[Element] u{anchorClause}
 
     UNION ALL
 
@@ -471,117 +587,304 @@ WITH UserTree AS (
         c.ElementId,
         c.ParentId,
         ISNULL(c.[Name], N'') AS [Name],
-        c.Details,
-        c.DetailsType,
         c.InboxName,
-        c.ExternalId,
-        c.SourceUrl,
         c.[Type],
         c.[Status],
         c.Created,
         c.Initialization,
         c.Started,
-        c.Finished,
-        CASE
-            WHEN LEN(ut.[Path]) = 0 THEN CAST(ISNULL(c.[Name], N'') AS NVARCHAR(MAX))
-            ELSE ut.[Path] + N' / ' + CAST(ISNULL(c.[Name], N'') AS NVARCHAR(MAX))
-        END AS [Path]
+        c.Finished
     FROM [gt].[Element] c
     INNER JOIN UserTree ut ON c.ParentId = ut.ElementId
-    WHERE c.[Status] <> 40
+    WHERE c.[Status] <> 40{childFilterClause}
 )
 SELECT
     ElementId,
     ParentId,
     [Name],
-    Details,
-    DetailsType,
     InboxName,
-    ExternalId,
-    SourceUrl,
     [Type],
     [Status],
     Created,
     Initialization,
     Started,
-    Finished,
-    CASE WHEN LEN([Path]) = 0 THEN [Name] ELSE [Path] END AS [Path]
-FROM UserTree");
+    Finished
+FROM UserTree";
+
+            return _taskContext.Database.SqlQuery<ElementMetadataRow>(FormattableStringFactory.Create(sql, args));
         }
 
-        public List<UserElementRow> GetAllNonDeletedElementsForUser(string userEmail)
+        public List<ElementMetadataRow> GetTreeElementsForUser(
+            string userEmail,
+            int? rootElementId,
+            bool includeFinishedToday,
+            bool includeDelayed,
+            DateTime todayStart,
+            DateTime tomorrowStart,
+            DateTime endOfToday)
         {
             if (string.IsNullOrWhiteSpace(userEmail))
             {
-                return new List<UserElementRow>();
+                return new List<ElementMetadataRow>();
             }
 
             if (_taskContext.Database.IsRelational())
             {
-                return BuildUserElementsSqlQuery(userEmail).AsEnumerable().ToList();
+                return BuildTreeElementsSqlQuery(
+                        userEmail,
+                        rootElementId,
+                        includeFinishedToday,
+                        includeDelayed,
+                        todayStart,
+                        tomorrowStart,
+                        endOfToday)
+                    .AsEnumerable()
+                    .ToList();
             }
 
-            var allElements = _taskContext.Element.AsNoTracking().ToList();
-            var rootIds = allElements.Where(e => e.ParentId == null).Select(e => e.ElementId).ToHashSet();
-            var userRoot = allElements.SingleOrDefault(e =>
-                e.Type == ElementType.User &&
-                e.Status != Status.Deleted &&
-                e.ParentId.HasValue &&
-                rootIds.Contains(e.ParentId.Value) &&
-                string.Equals(e.Name, userEmail, StringComparison.OrdinalIgnoreCase));
-
-            if (userRoot == null)
+            bool ChildPredicate(Element c)
             {
-                return new List<UserElementRow>();
+                if (c.Status == Status.Deleted)
+                {
+                    return false;
+                }
+
+                if (c.Status == Status.Finished)
+                {
+                    return includeFinishedToday &&
+                           c.Finished.HasValue &&
+                           c.Finished.Value >= todayStart &&
+                           c.Finished.Value < tomorrowStart;
+                }
+
+                if (!includeDelayed && c.Initialization.HasValue && c.Initialization.Value > endOfToday)
+                {
+                    return false;
+                }
+
+                return true;
+            }
+
+            return TraverseInMemorySubtree(userEmail, rootElementId, ChildPredicate, ToMetadataRow);
+        }
+
+        public IQueryable<ElementMetadataRow> BuildLast7DaysStatsElementsSqlQuery(
+            string userEmail,
+            int? rootElementId,
+            DateTime cutoffInclusiveStart)
+        {
+            string anchorClause = rootElementId.HasValue ? ElementRootAnchorSql : UserRootAnchorSql;
+            object anchorArg = rootElementId.HasValue ? (object)rootElementId.Value : userEmail;
+
+            var sql = $@"
+WITH UserTree AS (
+    SELECT
+        u.ElementId,
+        u.ParentId,
+        ISNULL(u.[Name], N'') AS [Name],
+        u.InboxName,
+        u.[Type],
+        u.[Status],
+        u.Created,
+        u.Initialization,
+        u.Started,
+        u.Finished
+    FROM [gt].[Element] u{anchorClause}
+
+    UNION ALL
+
+    SELECT
+        c.ElementId,
+        c.ParentId,
+        ISNULL(c.[Name], N'') AS [Name],
+        c.InboxName,
+        c.[Type],
+        c.[Status],
+        c.Created,
+        c.Initialization,
+        c.Started,
+        c.Finished
+    FROM [gt].[Element] c
+    INNER JOIN UserTree ut ON c.ParentId = ut.ElementId
+    WHERE c.[Status] <> 40
+      AND (
+          c.[Status] <> 30
+          OR (c.[Finished] IS NOT NULL AND c.[Finished] >= {{1}})
+      )
+)
+SELECT
+    ElementId,
+    ParentId,
+    [Name],
+    InboxName,
+    [Type],
+    [Status],
+    Created,
+    Initialization,
+    Started,
+    Finished
+FROM UserTree";
+
+            return _taskContext.Database.SqlQuery<ElementMetadataRow>(
+                FormattableStringFactory.Create(sql, anchorArg, cutoffInclusiveStart));
+        }
+
+        public List<ElementMetadataRow> GetLast7DaysStatsElementsForUser(
+            string userEmail,
+            int? rootElementId,
+            DateTime cutoffInclusiveStart)
+        {
+            if (string.IsNullOrWhiteSpace(userEmail))
+            {
+                return new List<ElementMetadataRow>();
+            }
+
+            if (_taskContext.Database.IsRelational())
+            {
+                return BuildLast7DaysStatsElementsSqlQuery(userEmail, rootElementId, cutoffInclusiveStart)
+                    .AsEnumerable()
+                    .ToList();
+            }
+
+            bool ChildPredicate(Element c) =>
+                c.Status != Status.Deleted &&
+                (c.Status != Status.Finished || (c.Finished.HasValue && c.Finished.Value >= cutoffInclusiveStart));
+
+            return TraverseInMemorySubtree(userEmail, rootElementId, ChildPredicate, ToMetadataRow);
+        }
+
+        public IQueryable<ElementSearchRow> BuildSearchElementsSqlQuery(
+            string userEmail,
+            int? rootElementId,
+            bool includeFinished)
+        {
+            const string activeOnlyFilter = @"
+      AND c.[Status] <> 30";
+
+            string anchorClause = rootElementId.HasValue ? ElementRootAnchorSql : UserRootAnchorSql;
+            string statusFilterClause = includeFinished ? string.Empty : activeOnlyFilter;
+            object anchorArg = rootElementId.HasValue ? (object)rootElementId.Value : userEmail;
+
+            var sql = $@"
+WITH UserTree AS (
+    SELECT
+        u.ElementId,
+        u.ParentId,
+        ISNULL(u.[Name], N'') AS [Name],
+        u.InboxName,
+        u.[Type],
+        u.[Status],
+        u.Created,
+        u.Finished
+    FROM [gt].[Element] u{anchorClause}
+
+    UNION ALL
+
+    SELECT
+        c.ElementId,
+        c.ParentId,
+        ISNULL(c.[Name], N'') AS [Name],
+        c.InboxName,
+        c.[Type],
+        c.[Status],
+        c.Created,
+        c.Finished
+    FROM [gt].[Element] c
+    INNER JOIN UserTree ut ON c.ParentId = ut.ElementId
+    WHERE c.[Status] <> 40{statusFilterClause}
+)
+SELECT
+    ut.ElementId,
+    ut.ParentId,
+    ut.[Name],
+    ut.InboxName,
+    ut.[Type],
+    ut.[Status],
+    ut.Created,
+    ut.Finished,
+    e.Details
+FROM UserTree ut
+INNER JOIN [gt].[Element] e ON e.ElementId = ut.ElementId";
+
+            return _taskContext.Database.SqlQuery<ElementSearchRow>(
+                FormattableStringFactory.Create(sql, anchorArg));
+        }
+
+        public IEnumerable<ElementSearchRow> EnumerateSearchElementsForUser(
+            string userEmail,
+            int? rootElementId,
+            bool includeFinished)
+        {
+            if (string.IsNullOrWhiteSpace(userEmail))
+            {
+                return Enumerable.Empty<ElementSearchRow>();
+            }
+
+            if (_taskContext.Database.IsRelational())
+            {
+                return BuildSearchElementsSqlQuery(userEmail, rootElementId, includeFinished).AsEnumerable();
+            }
+
+            bool ChildPredicate(Element c) =>
+                c.Status != Status.Deleted &&
+                (includeFinished || c.Status != Status.Finished);
+
+            return TraverseInMemorySubtree(userEmail, rootElementId, ChildPredicate, ToSearchRow);
+        }
+
+        private List<TRow> TraverseInMemorySubtree<TRow>(
+            string userEmail,
+            int? rootElementId,
+            Func<Element, bool> childPredicate,
+            Func<Element, TRow> selector)
+        {
+            var allElements = _taskContext.Element.AsNoTracking().ToList();
+            Element anchor;
+            if (rootElementId.HasValue)
+            {
+                anchor = allElements.SingleOrDefault(e => e.ElementId == rootElementId.Value && e.Status != Status.Deleted);
+            }
+            else
+            {
+                var rootIds = allElements.Where(e => e.ParentId == null).Select(e => e.ElementId).ToHashSet();
+                anchor = allElements.SingleOrDefault(e =>
+                    e.Type == ElementType.User &&
+                    e.Status != Status.Deleted &&
+                    e.ParentId.HasValue &&
+                    rootIds.Contains(e.ParentId.Value) &&
+                    string.Equals(e.Name, userEmail, StringComparison.OrdinalIgnoreCase));
+            }
+
+            if (anchor == null)
+            {
+                return new List<TRow>();
             }
 
             var childrenByParent = allElements
-                .Where(e => e.ParentId.HasValue && e.Status != Status.Deleted)
+                .Where(e => e.ParentId.HasValue && childPredicate(e))
                 .GroupBy(e => e.ParentId.Value)
                 .ToDictionary(g => g.Key, g => g.ToList());
 
-            var results = new List<UserElementRow>();
+            var results = new List<TRow>();
             var visited = new HashSet<int>();
-            var queue = new Queue<(Element Node, string Path)>();
-            queue.Enqueue((userRoot, string.Empty));
+            var queue = new Queue<Element>();
+            queue.Enqueue(anchor);
 
             while (queue.Count > 0)
             {
-                var (current, currentPath) = queue.Dequeue();
+                var current = queue.Dequeue();
                 if (!visited.Add(current.ElementId))
                 {
                     continue;
                 }
 
-                var nodeName = current.Name ?? string.Empty;
-                results.Add(new UserElementRow
-                {
-                    ElementId = current.ElementId,
-                    ParentId = current.ParentId,
-                    Name = nodeName,
-                    Details = current.Details,
-                    DetailsType = current.DetailsType,
-                    InboxName = current.InboxName,
-                    ExternalId = current.ExternalId,
-                    SourceUrl = current.SourceUrl,
-                    Type = (int)current.Type,
-                    Status = (int)current.Status,
-                    Created = current.Created,
-                    Initialization = current.Initialization,
-                    Started = current.Started,
-                    Finished = current.Finished,
-                    Path = string.IsNullOrEmpty(currentPath) ? nodeName : currentPath
-                });
+                results.Add(selector(current));
 
                 if (childrenByParent.TryGetValue(current.ElementId, out var children))
                 {
                     foreach (var child in children)
                     {
-                        var childName = child.Name ?? string.Empty;
-                        var nextPath = string.IsNullOrEmpty(currentPath)
-                            ? childName
-                            : $"{currentPath} / {childName}";
-                        queue.Enqueue((child, nextPath));
+                        queue.Enqueue(child);
                     }
                 }
             }
@@ -589,10 +892,64 @@ FROM UserTree");
             return results;
         }
 
+        private static ElementMetadataRow ToMetadataRow(Element element)
+        {
+            return new ElementMetadataRow
+            {
+                ElementId = element.ElementId,
+                ParentId = element.ParentId,
+                Name = element.Name ?? string.Empty,
+                InboxName = element.InboxName,
+                Type = (int)element.Type,
+                Status = (int)element.Status,
+                Created = element.Created,
+                Initialization = element.Initialization,
+                Started = element.Started,
+                Finished = element.Finished
+            };
+        }
+
+        private static ElementSearchRow ToSearchRow(Element element)
+        {
+            return new ElementSearchRow
+            {
+                ElementId = element.ElementId,
+                ParentId = element.ParentId,
+                Name = element.Name ?? string.Empty,
+                InboxName = element.InboxName,
+                Type = (int)element.Type,
+                Status = (int)element.Status,
+                Created = element.Created,
+                Finished = element.Finished,
+                Details = element.Details
+            };
+        }
+
         public UserElementRow GetElementWithPathForUser(int elementId, string userEmail)
         {
-            var ownership = CheckOwnership(elementId, userEmail);
-            if (!ownership.IsOwned || ownership.HasDeletedAncestor)
+            if (elementId <= 0 || string.IsNullOrWhiteSpace(userEmail))
+            {
+                return null;
+            }
+
+            var ancestors = GetAncestors(elementId);
+            if (ancestors.Count == 0 || ancestors.Any(a => a.Status == (int)Status.Deleted))
+            {
+                return null;
+            }
+
+            var nullParentIds = ancestors
+                .Where(a => a.ParentId == null)
+                .Select(a => a.ElementId)
+                .ToHashSet();
+
+            bool isOwned = ancestors.Any(u =>
+                u.Type == (int)ElementType.User &&
+                string.Equals(u.Name, userEmail, StringComparison.OrdinalIgnoreCase) &&
+                u.ParentId.HasValue &&
+                nullParentIds.Contains(u.ParentId.Value));
+
+            if (!isOwned)
             {
                 return null;
             }
@@ -603,18 +960,14 @@ FROM UserTree");
                 return null;
             }
 
-            // Build path from top-level node under user root down to element
             var segments = new List<string>();
-            var visited = new HashSet<int>();
-            var current = element;
-            while (current != null && visited.Add(current.ElementId))
+            foreach (var ancestor in ancestors.OrderBy(a => a.Depth))
             {
-                if (current.Type == ElementType.User)
+                if (ancestor.Type == (int)ElementType.User)
                 {
                     break;
                 }
-                segments.Add(current.Name ?? string.Empty);
-                current = current.ParentId.HasValue ? GetByIdNoTracking(current.ParentId.Value) : null;
+                segments.Add(ancestor.Name ?? string.Empty);
             }
             segments.Reverse();
 

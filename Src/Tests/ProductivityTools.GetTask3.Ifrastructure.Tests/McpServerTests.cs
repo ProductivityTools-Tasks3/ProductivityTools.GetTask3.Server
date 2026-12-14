@@ -461,15 +461,356 @@ namespace ProductivityTools.GetTask3.Ifrastructure.Tests
             var repo = new TaskRepository(context, CreateMapper(), new DateTimePT());
 
             var suspiciousEmail = "a' OR '1'='1";
-            var elementsSql = repo.BuildUserElementsSqlQuery(suspiciousEmail).ToQueryString();
-            Assert.IsTrue(elementsSql.Contains("WITH UserTree AS"), elementsSql);
-            Assert.IsTrue(elementsSql.Contains("@p0") || elementsSql.Contains("@__p_0"), elementsSql);
-            Assert.IsFalse(elementsSql.Contains("WHERE u.[Name] = 'a' OR '1'='1'"), elementsSql);
+            var todayStart = new DateTime(2026, 12, 14, 0, 0, 0);
+            var tomorrowStart = new DateTime(2026, 12, 15, 0, 0, 0);
+            var endOfToday = new DateTime(2026, 12, 14, 23, 59, 59);
+            var cutoffStart = new DateTime(2026, 12, 8, 0, 0, 0);
+
+            // 1. Tree SQL: full user tree (default: includeFinishedToday=true, includeDelayed=false)
+            var treeFullSql = repo.BuildTreeElementsSqlQuery(
+                suspiciousEmail, null, includeFinishedToday: true, includeDelayed: false, todayStart, tomorrowStart, endOfToday).ToQueryString();
+            AssertCteQueryStructure(treeFullSql, "UserTree", expectDetailsInCte: false, expectDetailsInOuter: false);
+            Assert.IsTrue(treeFullSql.Contains("@p0") || treeFullSql.Contains("@__p_0"), treeFullSql);
+            Assert.IsFalse(treeFullSql.Contains("WHERE u.[Name] = 'a' OR '1'='1'"), treeFullSql);
+            Assert.IsTrue(treeFullSql.Contains("u.[Type] = 4"), treeFullSql);
+            Assert.IsTrue(treeFullSql.Contains("c.[Status] <> 40"), treeFullSql);
+            Assert.IsTrue(treeFullSql.Contains("c.[Initialization] <="), treeFullSql);
+            Assert.IsTrue(treeFullSql.Contains("c.[Finished] >="), treeFullSql);
+            Assert.IsFalse(treeFullSql.Contains("NVARCHAR(MAX)", StringComparison.OrdinalIgnoreCase), treeFullSql);
+
+            // 2. Tree SQL: rootElementId-anchored, excludeFinishedToday, excludeDelayed
+            var treeRootSql = repo.BuildTreeElementsSqlQuery(
+                suspiciousEmail, 49189, includeFinishedToday: false, includeDelayed: false, todayStart, tomorrowStart, endOfToday).ToQueryString();
+            AssertCteQueryStructure(treeRootSql, "UserTree", expectDetailsInCte: false, expectDetailsInOuter: false);
+            Assert.IsTrue(treeRootSql.Contains("WHERE u.ElementId = @p0") || treeRootSql.Contains("WHERE u.ElementId = @__p_0"), treeRootSql);
+            Assert.IsFalse(treeRootSql.Contains("WHERE u.ElementId = 49189"), treeRootSql);
+            Assert.IsFalse(treeRootSql.Contains("u.[Type] = 4"), treeRootSql);
+            Assert.IsTrue(treeRootSql.Contains("c.[Status] <> 30"), treeRootSql);
+            Assert.IsTrue(treeRootSql.Contains("c.[Initialization] <="), treeRootSql);
+            Assert.IsFalse(treeRootSql.Contains("c.[Finished] >="), treeRootSql);
+
+            // 3. Tree SQL: rootElementId-anchored, includeDelayed=true (no Initialization filter)
+            var treeDelayedSql = repo.BuildTreeElementsSqlQuery(
+                suspiciousEmail, 49189, includeFinishedToday: false, includeDelayed: true, todayStart, tomorrowStart, endOfToday).ToQueryString();
+            AssertCteQueryStructure(treeDelayedSql, "UserTree", expectDetailsInCte: false, expectDetailsInOuter: false);
+            Assert.IsTrue(treeDelayedSql.Contains("c.[Status] <> 30"), treeDelayedSql);
+            Assert.IsFalse(treeDelayedSql.Contains("c.[Initialization] <="), treeDelayedSql);
+
+            // 4. Last7DaysStats SQL: full user tree & rootElementId-anchored
+            var statsFullSql = repo.BuildLast7DaysStatsElementsSqlQuery(suspiciousEmail, null, cutoffStart).ToQueryString();
+            AssertCteQueryStructure(statsFullSql, "UserTree", expectDetailsInCte: false, expectDetailsInOuter: false);
+            Assert.IsTrue(statsFullSql.Contains("u.[Type] = 4"), statsFullSql);
+            Assert.IsTrue(statsFullSql.Contains("c.[Status] <> 40"), statsFullSql);
+            Assert.IsTrue(statsFullSql.Contains("c.[Finished] IS NOT NULL AND c.[Finished] >="), statsFullSql);
+            Assert.IsFalse(statsFullSql.Contains("NVARCHAR(MAX)", StringComparison.OrdinalIgnoreCase), statsFullSql);
+
+            var statsRootSql = repo.BuildLast7DaysStatsElementsSqlQuery(suspiciousEmail, 49189, cutoffStart).ToQueryString();
+            AssertCteQueryStructure(statsRootSql, "UserTree", expectDetailsInCte: false, expectDetailsInOuter: false);
+            Assert.IsTrue(statsRootSql.Contains("WHERE u.ElementId = @p0") || statsRootSql.Contains("WHERE u.ElementId = @__p_0"), statsRootSql);
+            Assert.IsFalse(statsRootSql.Contains("WHERE u.ElementId = 49189"), statsRootSql);
+            Assert.IsFalse(statsRootSql.Contains("u.[Type] = 4"), statsRootSql);
+            Assert.IsTrue(statsRootSql.Contains("c.[Finished] IS NOT NULL AND c.[Finished] >="), statsRootSql);
+
+            // 5. Search SQL: active-only (prunes Status=30 in CTE; Details ONLY in outer JOIN, never inside CTE!)
+            var searchActiveSql = repo.BuildSearchElementsSqlQuery(suspiciousEmail, null, includeFinished: false).ToQueryString();
+            AssertCteQueryStructure(searchActiveSql, "UserTree", expectDetailsInCte: false, expectDetailsInOuter: true);
+            Assert.IsTrue(searchActiveSql.Contains("c.[Status] <> 40"), searchActiveSql);
+            Assert.IsTrue(searchActiveSql.Contains("c.[Status] <> 30"), searchActiveSql);
+            Assert.IsTrue(searchActiveSql.Contains("INNER JOIN [gt].[Element] e ON e.ElementId = ut.ElementId"), searchActiveSql);
+            Assert.IsFalse(searchActiveSql.Contains("NVARCHAR(MAX)", StringComparison.OrdinalIgnoreCase), searchActiveSql);
+
+            // 6. Search SQL: rootElementId-anchored + includeFinished=true
+            var searchRootFinishedSql = repo.BuildSearchElementsSqlQuery(suspiciousEmail, 49189, includeFinished: true).ToQueryString();
+            AssertCteQueryStructure(searchRootFinishedSql, "UserTree", expectDetailsInCte: false, expectDetailsInOuter: true);
+            Assert.IsTrue(searchRootFinishedSql.Contains("WHERE u.ElementId = @p0") || searchRootFinishedSql.Contains("WHERE u.ElementId = @__p_0"), searchRootFinishedSql);
+            Assert.IsFalse(searchRootFinishedSql.Contains("WHERE u.ElementId = 49189"), searchRootFinishedSql);
+            Assert.IsFalse(searchRootFinishedSql.Contains("u.[Type] = 4"), searchRootFinishedSql);
+            Assert.IsFalse(searchRootFinishedSql.Contains("c.[Status] <> 30"), searchRootFinishedSql);
+
+            // 7. Ancestors & IsSelfOrDescendant SQL
+            var ancestorsSql = repo.BuildAncestorsSqlQuery(49189).ToQueryString();
+            AssertCteQueryStructure(ancestorsSql, "Ancestors", expectDetailsInCte: false, expectDetailsInOuter: false);
+            Assert.IsTrue(ancestorsSql.Contains("@p0") || ancestorsSql.Contains("@__p_0"), ancestorsSql);
+            Assert.IsFalse(ancestorsSql.Contains("WHERE ElementId = 49189"), ancestorsSql);
 
             var descSql = repo.BuildIsSelfOrDescendantSqlQuery(42, 10).ToQueryString();
-            Assert.IsTrue(descSql.Contains("WITH Ancestors AS"), descSql);
+            AssertCteQueryStructure(descSql, "Ancestors", expectDetailsInCte: false, expectDetailsInOuter: false);
             Assert.IsTrue(descSql.Contains("@p0") || descSql.Contains("@__p_0"), descSql);
             Assert.IsFalse(descSql.Contains("WHERE ElementId = 42"), descSql);
+        }
+
+        private static void AssertCteQueryStructure(string sql, string cteName, bool expectDetailsInCte, bool expectDetailsInOuter)
+        {
+            var marker = $"WITH {cteName} AS (";
+            var startIdx = sql.IndexOf(marker, StringComparison.Ordinal);
+            Assert.IsTrue(startIdx >= 0, $"Expected '{marker}' in SQL:\n{sql}");
+            Assert.IsFalse(sql.Contains("FROM (\n"), $"CTE must not be wrapped inside a derived table subquery:\n{sql}");
+
+            int openParenIdx = startIdx + marker.Length - 1;
+            int depth = 0;
+            int closeParenIdx = -1;
+            for (int i = openParenIdx; i < sql.Length; i++)
+            {
+                if (sql[i] == '(') depth++;
+                else if (sql[i] == ')')
+                {
+                    depth--;
+                    if (depth == 0)
+                    {
+                        closeParenIdx = i;
+                        break;
+                    }
+                }
+            }
+
+            Assert.IsTrue(closeParenIdx > openParenIdx, $"Unbalanced CTE parentheses in SQL:\n{sql}");
+            var cteBody = sql.Substring(openParenIdx + 1, closeParenIdx - openParenIdx - 1);
+            var outerQuery = sql.Substring(closeParenIdx + 1);
+
+            Assert.AreEqual(expectDetailsInCte, cteBody.Contains("Details", StringComparison.OrdinalIgnoreCase), $"Unexpected Details presence in CTE body:\n{cteBody}");
+            Assert.AreEqual(expectDetailsInOuter, outerQuery.Contains("Details", StringComparison.OrdinalIgnoreCase), $"Unexpected Details presence in outer query:\n{outerQuery}");
+            Assert.IsFalse(cteBody.Contains("[Path]", StringComparison.OrdinalIgnoreCase), $"CTE body must not compute [Path]:\n{cteBody}");
+        }
+
+        [TestMethod]
+        public void GetTree_RootElementId_FilteringAndSubtreeScoping_MatchesSemantics()
+        {
+            var fixedNow = new DateTime(2026, 12, 14, 15, 30, 0);
+            var env = CreateEnvironment(UserA, new FixedDateTimePT(fixedNow));
+            using (env.Context)
+            {
+                var workBag = PersistNode(env.Context, env.Mapper, "Work", ElementType.TaskBag, env.Ids.UserAMainBagId);
+                var targetBag = PersistNode(env.Context, env.Mapper, "Sprint", ElementType.TaskBag, workBag.ElementId);
+                var otherBag = PersistNode(env.Context, env.Mapper, "Other", ElementType.TaskBag, env.Ids.UserAMainBagId);
+
+                var activeTask = PersistNode(env.Context, env.Mapper, "ActiveTask", ElementType.Task, targetBag.ElementId);
+                var inProgressTask = PersistNode(env.Context, env.Mapper, "InProgressTask", ElementType.Task, targetBag.ElementId, status: Status.InProgress);
+                var finishedToday = PersistNode(env.Context, env.Mapper, "FinishedToday", ElementType.Task, targetBag.ElementId, status: Status.Finished, finished: new DateTime(2026, 12, 14, 9, 0, 0));
+                var finishedYesterday = PersistNode(env.Context, env.Mapper, "FinishedYesterday", ElementType.Task, targetBag.ElementId, status: Status.Finished, finished: new DateTime(2026, 12, 13, 23, 59, 59));
+                var delayedTask = PersistNode(env.Context, env.Mapper, "FutureSprintTask", ElementType.Task, targetBag.ElementId, initialization: new DateTime(2026, 12, 20, 9, 0, 0));
+                var deletedTask = PersistNode(env.Context, env.Mapper, "DeletedTask", ElementType.Task, targetBag.ElementId, status: Status.Deleted);
+                var deletedFolder = PersistNode(env.Context, env.Mapper, "DeletedFolder", ElementType.TaskBag, targetBag.ElementId, status: Status.Deleted);
+                var taskUnderDeleted = PersistNode(env.Context, env.Mapper, "HiddenChild", ElementType.Task, deletedFolder.ElementId);
+                var outsideTask = PersistNode(env.Context, env.Mapper, "OutsideTask", ElementType.Task, otherBag.ElementId);
+
+                // Default: rootElementId=targetBag, includeFinishedToday=true, includeDelayed=false
+                using (var doc = JsonDocument.Parse(env.Tools.GetTree(rootElementId: targetBag.ElementId, includeFinishedToday: true, includeDelayed: false)))
+                {
+                    Assert.AreEqual(targetBag.ElementId, doc.RootElement.GetProperty("elementId").GetInt32());
+                    var json = doc.RootElement.ToString();
+                    Assert.IsTrue(json.Contains("ActiveTask"), json);
+                    Assert.IsTrue(json.Contains("InProgressTask"), json);
+                    Assert.IsTrue(json.Contains("FinishedToday"), json);
+                    Assert.IsFalse(json.Contains("FinishedYesterday"), json);
+                    Assert.IsFalse(json.Contains("FutureSprintTask"), json);
+                    Assert.IsFalse(json.Contains("DeletedTask"), json);
+                    Assert.IsFalse(json.Contains("HiddenChild"), json);
+                    Assert.IsFalse(json.Contains("OutsideTask"), json);
+                }
+
+                // includeFinishedToday=false excludes FinishedToday
+                using (var doc = JsonDocument.Parse(env.Tools.GetTree(rootElementId: targetBag.ElementId, includeFinishedToday: false, includeDelayed: false)))
+                {
+                    var json = doc.RootElement.ToString();
+                    Assert.IsTrue(json.Contains("ActiveTask"), json);
+                    Assert.IsFalse(json.Contains("FinishedToday"), json);
+                }
+
+                // includeDelayed=true includes FutureSprintTask
+                using (var doc = JsonDocument.Parse(env.Tools.GetTree(rootElementId: targetBag.ElementId, includeFinishedToday: true, includeDelayed: true)))
+                {
+                    var json = doc.RootElement.ToString();
+                    Assert.IsTrue(json.Contains("FutureSprintTask"), json);
+                    Assert.IsFalse(json.Contains("FinishedYesterday"), json);
+                }
+
+                // Delayed node itself as rootElementId is still returned
+                using (var doc = JsonDocument.Parse(env.Tools.GetTree(rootElementId: delayedTask.ElementId, includeFinishedToday: true, includeDelayed: false)))
+                {
+                    Assert.AreEqual(delayedTask.ElementId, doc.RootElement.GetProperty("elementId").GetInt32());
+                    Assert.AreEqual("FutureSprintTask", doc.RootElement.GetProperty("name").GetString());
+                }
+
+                // Invalid / deleted / under-deleted roots throw KeyNotFoundException
+                Assert.ThrowsException<KeyNotFoundException>(() => env.Tools.GetTree(rootElementId: deletedTask.ElementId));
+                Assert.ThrowsException<KeyNotFoundException>(() => env.Tools.GetTree(rootElementId: taskUnderDeleted.ElementId));
+                Assert.ThrowsException<KeyNotFoundException>(() => env.Tools.GetTree(rootElementId: 0));
+                Assert.ThrowsException<KeyNotFoundException>(() => env.Tools.GetTree(rootElementId: -1));
+                Assert.ThrowsException<KeyNotFoundException>(() => env.Tools.GetTree(rootElementId: 999999));
+
+                // Unused vars check
+                Assert.IsTrue(activeTask.ElementId > 0 && inProgressTask.ElementId > 0 && finishedToday.ElementId > 0 && finishedYesterday.ElementId > 0 && outsideTask.ElementId > 0);
+            }
+        }
+
+        [TestMethod]
+        public void SearchTasks_PolishDiacritics_RootScoping_AndFullPathReconstruction()
+        {
+            var fixedNow = new DateTime(2026, 12, 14, 15, 30, 0);
+            var env = CreateEnvironment(UserA, new FixedDateTimePT(fixedNow));
+            using (env.Context)
+            {
+                var workBag = PersistNode(env.Context, env.Mapper, "Work", ElementType.TaskBag, env.Ids.UserAMainBagId);
+                var deepInbox = PersistNode(env.Context, env.Mapper, "ProjektŁódź", ElementType.TaskBag, workBag.ElementId, inboxName: "LodzInbox");
+                var subBag = PersistNode(env.Context, env.Mapper, "Etap1", ElementType.TaskBag, deepInbox.ElementId);
+                var siblingBag = PersistNode(env.Context, env.Mapper, "Inne", ElementType.TaskBag, env.Ids.UserAMainBagId);
+
+                // Created via MCP tool so Details contains System.Text.Json \uXXXX escapes for Polish characters
+                int mcpTaskId;
+                using (var doc = JsonDocument.Parse(env.Tools.CreateTask(
+                    name: "Zażółć gęślą jaźń",
+                    parentId: subBag.ElementId,
+                    markdown: "Szczegóły wyjazdu do **Łodzi** oraz lista źródeł.")))
+                {
+                    mcpTaskId = doc.RootElement.GetProperty("elementId").GetInt32();
+                }
+
+                // Finished task with Polish text inside same nested subtree
+                var finishedPolish = PersistNode(
+                    env.Context,
+                    env.Mapper,
+                    "Zamknięta Łódź",
+                    ElementType.Task,
+                    subBag.ElementId,
+                    status: Status.Finished,
+                    finished: new DateTime(2026, 12, 1, 12, 0, 0),
+                    details: "[{\"type\":\"title\",\"children\":[{\"text\":\"Zamknięta Łódź\"}]},{\"type\":\"p\",\"children\":[{\"text\":\"archiwalne źródło\"}]}]");
+
+                // Outside subtree task that also matches "łódź"
+                PersistNode(env.Context, env.Mapper, "Łódź poza zakresem", ElementType.Task, siblingBag.ElementId);
+
+                var deletedFolder = PersistNode(env.Context, env.Mapper, "Usunięty", ElementType.TaskBag, workBag.ElementId, status: Status.Deleted);
+                var hiddenTask = PersistNode(env.Context, env.Mapper, "Ukryta Łódź", ElementType.Task, deletedFolder.ElementId);
+
+                // 1. ASCII query with ł->l and diacritics matches Name + JSON-escaped Details inside nested rootElementId and reconstructs FULL path
+                using (var doc = JsonDocument.Parse(env.Tools.SearchTasks("zazolc lodzi zrodel", rootElementId: deepInbox.ElementId, includeFinished: false)))
+                {
+                    Assert.AreEqual(1, doc.RootElement.GetProperty("totalCount").GetInt32());
+                    var item = doc.RootElement.GetProperty("items")[0];
+                    Assert.AreEqual(mcpTaskId, item.GetProperty("elementId").GetInt32());
+                    Assert.AreEqual("Main / Work / ProjektŁódź / Etap1 / Zażółć gęślą jaźń", item.GetProperty("path").GetString());
+                    Assert.IsTrue(item.GetProperty("preview").GetString().Contains("Łodzi"));
+                }
+
+                // 2. Searching for the nested rootElementId bag itself returns its exact full path
+                using (var doc = JsonDocument.Parse(env.Tools.SearchTasks("lodzinbox", rootElementId: deepInbox.ElementId, includeFinished: false)))
+                {
+                    Assert.AreEqual(1, doc.RootElement.GetProperty("totalCount").GetInt32());
+                    var item = doc.RootElement.GetProperty("items")[0];
+                    Assert.AreEqual(deepInbox.ElementId, item.GetProperty("elementId").GetInt32());
+                    Assert.AreEqual("Main / Work / ProjektŁódź", item.GetProperty("path").GetString());
+                }
+
+                // 3. includeFinished=false excludes finishedPolish, includeFinished=true includes it with full path
+                using (var doc = JsonDocument.Parse(env.Tools.SearchTasks("zamknieta lodz", rootElementId: deepInbox.ElementId, includeFinished: false)))
+                {
+                    Assert.AreEqual(0, doc.RootElement.GetProperty("totalCount").GetInt32());
+                }
+                using (var doc = JsonDocument.Parse(env.Tools.SearchTasks("zamknieta lodz", rootElementId: deepInbox.ElementId, includeFinished: true)))
+                {
+                    Assert.AreEqual(1, doc.RootElement.GetProperty("totalCount").GetInt32());
+                    var item = doc.RootElement.GetProperty("items")[0];
+                    Assert.AreEqual(finishedPolish.ElementId, item.GetProperty("elementId").GetInt32());
+                    Assert.AreEqual("Main / Work / ProjektŁódź / Etap1 / Zamknięta Łódź", item.GetProperty("path").GetString());
+                }
+
+                // 4. Full-tree search (rootElementId=null) finds sibling outside deepInbox too, never deleted
+                using (var doc = JsonDocument.Parse(env.Tools.SearchTasks("lodz", rootElementId: null, includeFinished: false)))
+                {
+                    var ids = doc.RootElement.GetProperty("items").EnumerateArray().Select(i => i.GetProperty("elementId").GetInt32()).ToList();
+                    CollectionAssert.Contains(ids, deepInbox.ElementId);
+                    CollectionAssert.Contains(ids, mcpTaskId);
+                    CollectionAssert.DoesNotContain(ids, hiddenTask.ElementId);
+                    CollectionAssert.DoesNotContain(ids, finishedPolish.ElementId);
+                }
+
+                // 5. Invalid / deleted roots throw KeyNotFoundException
+                Assert.ThrowsException<KeyNotFoundException>(() => env.Tools.SearchTasks("lodz", rootElementId: deletedFolder.ElementId));
+                Assert.ThrowsException<KeyNotFoundException>(() => env.Tools.SearchTasks("lodz", rootElementId: hiddenTask.ElementId));
+                Assert.ThrowsException<KeyNotFoundException>(() => env.Tools.SearchTasks("lodz", rootElementId: 0));
+            }
+        }
+
+        [TestMethod]
+        public void GetLast7DaysStats_ExactCutoffBoundary_AndNestedRootPathReconstruction()
+        {
+            var fixedNow = new DateTime(2026, 12, 14, 15, 30, 0);
+            var env = CreateEnvironment(UserA, new FixedDateTimePT(fixedNow));
+            using (env.Context)
+            {
+                var workBag = PersistNode(env.Context, env.Mapper, "Work", ElementType.TaskBag, env.Ids.UserAMainBagId);
+                var sprintBag = PersistNode(env.Context, env.Mapper, "Sprint42", ElementType.TaskBag, workBag.ElementId);
+                var subBag = PersistNode(env.Context, env.Mapper, "Backend", ElementType.TaskBag, sprintBag.ElementId);
+                var otherBag = PersistNode(env.Context, env.Mapper, "Other", ElementType.TaskBag, env.Ids.UserAMainBagId);
+
+                // Inside Sprint42:
+                PersistNode(env.Context, env.Mapper, "OpenTask", ElementType.Task, subBag.ElementId);
+                PersistNode(env.Context, env.Mapper, "InProgTask", ElementType.Task, subBag.ElementId, status: Status.InProgress);
+                PersistNode(env.Context, env.Mapper, "DelayedSprintTask", ElementType.Task, subBag.ElementId, initialization: new DateTime(2026, 12, 15, 0, 0, 0));
+
+                // Exact boundary tests for now = 2026-12-14:
+                // cutoffDate = 2026-12-07 -> Finished.Date > 2026-12-07 <=> Finished >= 2026-12-08 00:00:00
+                var finishedOnBoundaryInclusive = PersistNode(
+                    env.Context, env.Mapper, "BoundaryInclusive", ElementType.Task, subBag.ElementId,
+                    status: Status.Finished, finished: new DateTime(2026, 12, 8, 0, 0, 0));
+                var finishedJustOutsideCutoff = PersistNode(
+                    env.Context, env.Mapper, "BoundaryExclusive", ElementType.Task, subBag.ElementId,
+                    status: Status.Finished, finished: new DateTime(2026, 12, 7, 23, 59, 59));
+                var finishedToday = PersistNode(
+                    env.Context, env.Mapper, "FinishedTodayTask", ElementType.Task, subBag.ElementId,
+                    status: Status.Finished, finished: new DateTime(2026, 12, 14, 11, 0, 0));
+
+                // Outside Sprint42:
+                var outsideFinished = PersistNode(
+                    env.Context, env.Mapper, "OutsideFinished", ElementType.Task, otherBag.ElementId,
+                    status: Status.Finished, finished: new DateTime(2026, 12, 14, 10, 0, 0));
+
+                // 1. Scoped to nested Sprint42 bag
+                using (var doc = JsonDocument.Parse(env.Tools.GetLast7DaysStats(rootElementId: sprintBag.ElementId)))
+                {
+                    Assert.AreEqual(sprintBag.ElementId, doc.RootElement.GetProperty("rootElementId").GetInt32());
+                    Assert.AreEqual(2, doc.RootElement.GetProperty("openCount").GetInt32());
+                    Assert.AreEqual(1, doc.RootElement.GetProperty("inProgressCount").GetInt32());
+                    Assert.AreEqual(1, doc.RootElement.GetProperty("delayedCount").GetInt32());
+                    Assert.AreEqual(2, doc.RootElement.GetProperty("finishedLast7DaysCount").GetInt32());
+
+                    var finishedTasks = doc.RootElement.GetProperty("finishedTasks").EnumerateArray().ToList();
+                    Assert.AreEqual(2, finishedTasks.Count);
+                    Assert.AreEqual(finishedToday.ElementId, finishedTasks[0].GetProperty("elementId").GetInt32());
+                    Assert.AreEqual("Main / Work / Sprint42 / Backend / FinishedTodayTask", finishedTasks[0].GetProperty("path").GetString());
+                    Assert.AreEqual(finishedOnBoundaryInclusive.ElementId, finishedTasks[1].GetProperty("elementId").GetInt32());
+                    Assert.AreEqual("Main / Work / Sprint42 / Backend / BoundaryInclusive", finishedTasks[1].GetProperty("path").GetString());
+                    Assert.IsFalse(finishedTasks.Any(t => t.GetProperty("elementId").GetInt32() == finishedJustOutsideCutoff.ElementId));
+                    Assert.IsFalse(finishedTasks.Any(t => t.GetProperty("elementId").GetInt32() == outsideFinished.ElementId));
+                }
+
+                // 2. Full user tree (rootElementId=null) vs explicit rootElementId=userAId produce identical counts and paths
+                using (var fullDoc = JsonDocument.Parse(env.Tools.GetLast7DaysStats(rootElementId: null)))
+                using (var userRootDoc = JsonDocument.Parse(env.Tools.GetLast7DaysStats(rootElementId: env.Ids.UserAId)))
+                {
+                    Assert.AreEqual(3, fullDoc.RootElement.GetProperty("finishedLast7DaysCount").GetInt32());
+                    Assert.AreEqual(3, userRootDoc.RootElement.GetProperty("finishedLast7DaysCount").GetInt32());
+                    Assert.AreEqual(
+                        fullDoc.RootElement.GetProperty("openCount").GetInt32(),
+                        userRootDoc.RootElement.GetProperty("openCount").GetInt32());
+                    Assert.AreEqual(
+                        fullDoc.RootElement.GetProperty("delayedCount").GetInt32(),
+                        userRootDoc.RootElement.GetProperty("delayedCount").GetInt32());
+
+                    var fullPaths = fullDoc.RootElement.GetProperty("finishedTasks").EnumerateArray()
+                        .Select(t => t.GetProperty("path").GetString()).ToList();
+                    var userRootPaths = userRootDoc.RootElement.GetProperty("finishedTasks").EnumerateArray()
+                        .Select(t => t.GetProperty("path").GetString()).ToList();
+                    CollectionAssert.AreEqual(fullPaths, userRootPaths);
+                    CollectionAssert.Contains(fullPaths, "Main / Other / OutsideFinished");
+                    CollectionAssert.Contains(fullPaths, "Main / Work / Sprint42 / Backend / BoundaryInclusive");
+                }
+
+                // 3. Deleted / invalid rootElementId throws KeyNotFoundException
+                var deletedBag = PersistNode(env.Context, env.Mapper, "DeletedBag", ElementType.TaskBag, workBag.ElementId, status: Status.Deleted);
+                Assert.ThrowsException<KeyNotFoundException>(() => env.Tools.GetLast7DaysStats(rootElementId: deletedBag.ElementId));
+                Assert.ThrowsException<KeyNotFoundException>(() => env.Tools.GetLast7DaysStats(rootElementId: 0));
+            }
         }
 
         [TestMethod]
@@ -672,14 +1013,20 @@ namespace ProductivityTools.GetTask3.Ifrastructure.Tests
             public TestIds Ids { get; set; }
         }
 
-        private static McpTestEnv CreateEnvironment(string defaultEmail)
+        private sealed class FixedDateTimePT : IDateTimePT
+        {
+            public FixedDateTimePT(DateTime now) => Now = now;
+            public DateTime Now { get; }
+        }
+
+        private static McpTestEnv CreateEnvironment(string defaultEmail, IDateTimePT dateTimeOverride = null)
         {
             var options = new DbContextOptionsBuilder<TaskContext>()
                 .UseInMemoryDatabase(Guid.NewGuid().ToString())
                 .Options;
             var context = new TaskContext(options);
             var mapper = CreateMapper();
-            var dateTime = new DateTimePT();
+            var dateTime = dateTimeOverride ?? new DateTimePT();
             var repository = new TaskRepository(context, mapper, dateTime);
             var unitOfWork = new TaskUnitOfWork(context, repository, null, null);
             var queries = new TaskQueries(repository, null, mapper, dateTime);
@@ -694,7 +1041,7 @@ namespace ProductivityTools.GetTask3.Ifrastructure.Tests
                 })
                 .Build();
 
-            var ids = SeedTree(context, mapper);
+            var ids = SeedTree(context, mapper, dateTime.Now);
             var accessor = new HttpContextAccessor { HttpContext = new DefaultHttpContext() };
             var userContext = new HttpContextMcpUserContext(accessor, config);
             var tools = new GetTaskMcpTools(queries, commands, userContext, config);
@@ -721,9 +1068,12 @@ namespace ProductivityTools.GetTask3.Ifrastructure.Tests
             ElementType type,
             int? parentId,
             string inboxName = null,
-            DateTime? initialization = null)
+            DateTime? initialization = null,
+            Status status = Status.New,
+            DateTime? finished = null,
+            string details = null)
         {
-            var domain = new Domain.Element(name, null, "Slate", type, parentId);
+            var domain = new Domain.Element(name, details, "Slate", type, parentId);
             if (!string.IsNullOrEmpty(inboxName))
             {
                 domain.SetInboxName(inboxName);
@@ -731,6 +1081,18 @@ namespace ProductivityTools.GetTask3.Ifrastructure.Tests
             if (initialization.HasValue)
             {
                 domain.Delay(initialization.Value);
+            }
+            if (status == Status.InProgress)
+            {
+                domain.Start(DateTime.Now);
+            }
+            else if (status == Status.Finished)
+            {
+                domain.Finish(finished ?? DateTime.Now);
+            }
+            else if (status == Status.Deleted)
+            {
+                domain.Delete();
             }
 
             var entity = mapper.Map<Infrastructure.Element>(domain);
@@ -740,13 +1102,14 @@ namespace ProductivityTools.GetTask3.Ifrastructure.Tests
             return entity;
         }
 
-        private static TestIds SeedTree(TaskContext context, IMapper mapper)
+        private static TestIds SeedTree(TaskContext context, IMapper mapper, DateTime? nowOverride = null)
         {
+            var now = nowOverride ?? DateTime.Now;
             var root = PersistNode(context, mapper, "root", ElementType.TaskBag, null);
             var userA = PersistNode(context, mapper, UserA, ElementType.User, root.ElementId);
             var mainBag = PersistNode(context, mapper, "Main", ElementType.TaskBag, userA.ElementId);
             var inboxA = PersistNode(context, mapper, "iPawelPC", ElementType.TaskBag, mainBag.ElementId, inboxName: "iPawelPC");
-            var delayedTask = PersistNode(context, mapper, "DelayedTask", ElementType.Task, inboxA.ElementId, initialization: DateTime.Now.AddDays(10));
+            var delayedTask = PersistNode(context, mapper, "DelayedTask", ElementType.Task, inboxA.ElementId, initialization: now.AddDays(10));
 
             var userB = PersistNode(context, mapper, UserB, ElementType.User, root.ElementId);
             var inboxB = PersistNode(context, mapper, "GosiaInbox", ElementType.TaskBag, userB.ElementId, inboxName: "GosiaInbox");

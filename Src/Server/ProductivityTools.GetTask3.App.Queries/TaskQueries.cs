@@ -189,31 +189,62 @@ namespace ProductivityTools.GetTask3.App.Queries
 
         public UserTreeNodeView GetUserTree(string userEmail, int? rootElementId = null, bool includeFinishedToday = true, bool includeDelayed = false)
         {
-            var allRows = _taskRepository.GetAllNonDeletedElementsForUser(userEmail);
-            if (allRows.Count == 0)
+            if (rootElementId.HasValue)
             {
+                if (rootElementId.Value <= 0)
+                {
+                    throw new KeyNotFoundException($"Element {rootElementId.Value} was not found.");
+                }
+
+                var ownership = _taskRepository.CheckOwnership(rootElementId.Value, userEmail);
+                if (!ownership.IsOwned || ownership.HasDeletedAncestor)
+                {
+                    throw new KeyNotFoundException($"Element {rootElementId.Value} was not found.");
+                }
+            }
+
+            var now = _dateTime.Now;
+            var todayStart = now.Date;
+            var tomorrowStart = todayStart.AddDays(1);
+            var endOfToday = tomorrowStart.AddSeconds(-1);
+
+            var rows = _taskRepository.GetTreeElementsForUser(
+                userEmail,
+                rootElementId,
+                includeFinishedToday,
+                includeDelayed,
+                todayStart,
+                tomorrowStart,
+                endOfToday);
+
+            if (rows.Count == 0)
+            {
+                if (rootElementId.HasValue)
+                {
+                    throw new KeyNotFoundException($"Element {rootElementId.Value} was not found.");
+                }
                 return null;
             }
 
-            var byId = allRows.ToDictionary(r => r.ElementId);
-            UserElementRow root;
+            ElementMetadataRow root;
             if (rootElementId.HasValue)
             {
-                if (rootElementId.Value <= 0 || !byId.TryGetValue(rootElementId.Value, out root))
+                root = rows.SingleOrDefault(r => r.ElementId == rootElementId.Value);
+                if (root == null)
                 {
                     throw new KeyNotFoundException($"Element {rootElementId.Value} was not found.");
                 }
             }
             else
             {
-                root = allRows.First(r => r.Type == (int)ElementType.User);
+                root = rows.FirstOrDefault(r => r.Type == (int)ElementType.User);
+                if (root == null)
+                {
+                    return null;
+                }
             }
 
-            var now = _dateTime.Now;
-            var endOfToday = now.AddDays(1).Date.AddSeconds(-1);
-            var todayDate = now.Date;
-
-            bool ShouldIncludeChild(UserElementRow row)
+            bool ShouldIncludeChild(ElementMetadataRow row)
             {
                 if (row.Status == (int)Status.Deleted)
                 {
@@ -222,7 +253,10 @@ namespace ProductivityTools.GetTask3.App.Queries
 
                 if (row.Status == (int)Status.Finished)
                 {
-                    return includeFinishedToday && row.Finished.HasValue && row.Finished.Value.Date == todayDate;
+                    return includeFinishedToday &&
+                           row.Finished.HasValue &&
+                           row.Finished.Value >= todayStart &&
+                           row.Finished.Value < tomorrowStart;
                 }
 
                 if (!includeDelayed && row.Initialization.HasValue && row.Initialization.Value > endOfToday)
@@ -233,8 +267,8 @@ namespace ProductivityTools.GetTask3.App.Queries
                 return true;
             }
 
-            var childrenByParent = allRows
-                .Where(r => r.ParentId.HasValue && ShouldIncludeChild(r))
+            var childrenByParent = rows
+                .Where(r => r.ElementId != root.ElementId && r.ParentId.HasValue && ShouldIncludeChild(r))
                 .GroupBy(r => r.ParentId.Value)
                 .ToDictionary(
                     g => g.Key,
@@ -242,7 +276,7 @@ namespace ProductivityTools.GetTask3.App.Queries
                           .ThenBy(x => x.ElementId)
                           .ToList());
 
-            UserTreeNodeView BuildNode(UserElementRow row)
+            UserTreeNodeView BuildNode(ElementMetadataRow row)
             {
                 var dto = new UserTreeNodeView
                 {
@@ -305,33 +339,31 @@ namespace ProductivityTools.GetTask3.App.Queries
                 throw new ArgumentException("Search query cannot be empty.", nameof(query));
             }
 
-            var allRows = _taskRepository.GetAllNonDeletedElementsForUser(userEmail);
-            if (allRows.Count == 0)
-            {
-                return new TaskSearchResultView();
-            }
-
-            HashSet<int> allowedIds = null;
+            string anchorPathPrefix = string.Empty;
             if (rootElementId.HasValue)
             {
-                if (rootElementId.Value <= 0 || !allRows.Any(r => r.ElementId == rootElementId.Value))
+                if (rootElementId.Value <= 0 ||
+                    !TryResolveOwnedRootPathPrefix(rootElementId.Value, userEmail, out anchorPathPrefix))
                 {
                     throw new KeyNotFoundException($"Root element {rootElementId.Value} was not found.");
                 }
-                allowedIds = CollectSubtreeIds(allRows, rootElementId.Value);
             }
 
             var clampedLimit = Math.Clamp(limit <= 0 ? 25 : limit, 1, 100);
+            var nodeMap = new Dictionary<int, (int? ParentId, string Name, int Type)>();
             var matched = new List<TaskSearchItemView>();
             int totalCount = 0;
+            int anchorId = rootElementId ?? 0;
 
-            foreach (var row in allRows)
+            foreach (var row in _taskRepository.EnumerateSearchElementsForUser(userEmail, rootElementId, includeFinished))
             {
-                if (row.Type == (int)ElementType.User)
+                nodeMap[row.ElementId] = (row.ParentId, row.Name ?? string.Empty, row.Type);
+                if (anchorId == 0 && row.Type == (int)ElementType.User)
                 {
-                    continue;
+                    anchorId = row.ElementId;
                 }
-                if (allowedIds != null && !allowedIds.Contains(row.ElementId))
+
+                if (row.Type == (int)ElementType.User)
                 {
                     continue;
                 }
@@ -340,25 +372,46 @@ namespace ProductivityTools.GetTask3.App.Queries
                     continue;
                 }
 
-                var plain = detailsPlainTextExtractor != null
-                    ? (detailsPlainTextExtractor(row.Details) ?? string.Empty)
-                    : (row.Details ?? string.Empty);
+                var nameInboxNorm = NormalizeForSearch($"{row.Name} {row.InboxName}");
+                bool nameMatched = tokens.All(t => nameInboxNorm.Contains(t, StringComparison.Ordinal));
+                string plain = null;
 
-                var haystack = NormalizeForSearch($"{row.Name} {row.InboxName} {plain}");
-                if (!tokens.All(t => haystack.Contains(t, StringComparison.Ordinal)))
+                if (!nameMatched)
                 {
-                    continue;
+                    if (string.IsNullOrWhiteSpace(row.Details))
+                    {
+                        continue;
+                    }
+
+                    plain = detailsPlainTextExtractor != null
+                        ? (detailsPlainTextExtractor(row.Details) ?? string.Empty)
+                        : row.Details;
+
+                    var haystack = string.IsNullOrEmpty(plain)
+                        ? nameInboxNorm
+                        : $"{nameInboxNorm} {NormalizeForSearch(plain)}";
+
+                    if (!tokens.All(t => haystack.Contains(t, StringComparison.Ordinal)))
+                    {
+                        continue;
+                    }
                 }
 
                 totalCount++;
                 if (matched.Count < clampedLimit)
                 {
+                    if (plain == null)
+                    {
+                        plain = detailsPlainTextExtractor != null
+                            ? (detailsPlainTextExtractor(row.Details) ?? string.Empty)
+                            : (row.Details ?? string.Empty);
+                    }
+
                     var preview = plain.Length > 240 ? plain.Substring(0, 240).TrimEnd() + "..." : plain;
                     matched.Add(new TaskSearchItemView
                     {
                         ElementId = row.ElementId,
                         ParentId = row.ParentId,
-                        Path = row.Path,
                         Name = row.Name,
                         Type = ((ElementType)row.Type).ToString(),
                         Status = ((Status)row.Status).ToString(),
@@ -370,6 +423,17 @@ namespace ProductivityTools.GetTask3.App.Queries
                 }
             }
 
+            if (rootElementId.HasValue && nodeMap.Count == 0)
+            {
+                throw new KeyNotFoundException($"Root element {rootElementId.Value} was not found.");
+            }
+
+            var pathCache = new Dictionary<int, string>();
+            foreach (var item in matched)
+            {
+                item.Path = ResolvePath(item.ElementId, nodeMap, anchorId, anchorPathPrefix, pathCache);
+            }
+
             return new TaskSearchResultView
             {
                 TotalCount = totalCount,
@@ -379,29 +443,39 @@ namespace ProductivityTools.GetTask3.App.Queries
 
         public Last7DaysStatsView GetLast7DaysStatsForUser(string userEmail, int? rootElementId = null)
         {
-            var allRows = _taskRepository.GetAllNonDeletedElementsForUser(userEmail);
-            if (allRows.Count == 0)
-            {
-                return new Last7DaysStatsView { RootElementId = rootElementId };
-            }
-
-            HashSet<int> allowedIds = null;
+            string anchorPathPrefix = string.Empty;
             if (rootElementId.HasValue)
             {
-                if (rootElementId.Value <= 0 || !allRows.Any(r => r.ElementId == rootElementId.Value))
+                if (rootElementId.Value <= 0 ||
+                    !TryResolveOwnedRootPathPrefix(rootElementId.Value, userEmail, out anchorPathPrefix))
                 {
                     throw new KeyNotFoundException($"Root element {rootElementId.Value} was not found.");
                 }
-                allowedIds = CollectSubtreeIds(allRows, rootElementId.Value);
             }
 
             var now = _dateTime.Now;
             var endOfToday = now.AddDays(1).Date.AddSeconds(-1);
             var cutoffDate = now.Date.AddDays(-7);
+            var cutoffInclusiveStart = now.Date.AddDays(-6);
 
-            var tasks = allRows
+            var rows = _taskRepository.GetLast7DaysStatsElementsForUser(userEmail, rootElementId, cutoffInclusiveStart);
+            if (rows.Count == 0)
+            {
+                if (rootElementId.HasValue)
+                {
+                    throw new KeyNotFoundException($"Root element {rootElementId.Value} was not found.");
+                }
+                return new Last7DaysStatsView { RootElementId = rootElementId };
+            }
+
+            var nodeMap = rows.ToDictionary(
+                r => r.ElementId,
+                r => (r.ParentId, r.Name ?? string.Empty, r.Type));
+
+            int anchorId = rootElementId ?? rows.FirstOrDefault(r => r.Type == (int)ElementType.User)?.ElementId ?? 0;
+
+            var tasks = rows
                 .Where(r => r.Type == (int)ElementType.Task)
-                .Where(r => allowedIds == null || allowedIds.Contains(r.ElementId))
                 .ToList();
 
             var openActive = tasks.Where(t => t.Status != (int)Status.Finished && (!t.Initialization.HasValue || t.Initialization.Value <= endOfToday)).ToList();
@@ -421,6 +495,7 @@ namespace ProductivityTools.GetTask3.App.Queries
                 })
                 .ToList();
 
+            var pathCache = new Dictionary<int, string>();
             return new Last7DaysStatsView
             {
                 RootElementId = rootElementId,
@@ -433,39 +508,119 @@ namespace ProductivityTools.GetTask3.App.Queries
                 {
                     ElementId = t.ElementId,
                     ParentId = t.ParentId,
-                    Path = t.Path,
+                    Path = ResolvePath(t.ElementId, nodeMap, anchorId, anchorPathPrefix, pathCache),
                     Name = t.Name,
                     Finished = t.Finished
                 }).ToList()
             };
         }
 
-        private static HashSet<int> CollectSubtreeIds(List<UserElementRow> allRows, int rootId)
+        private bool TryResolveOwnedRootPathPrefix(int rootElementId, string userEmail, out string pathPrefix)
         {
-            var childrenByParent = allRows
-                .Where(r => r.ParentId.HasValue)
-                .GroupBy(r => r.ParentId.Value)
-                .ToDictionary(g => g.Key, g => g.Select(x => x.ElementId).ToList());
-
-            var result = new HashSet<int>();
-            var queue = new Queue<int>();
-            queue.Enqueue(rootId);
-            while (queue.Count > 0)
+            pathPrefix = string.Empty;
+            if (rootElementId <= 0 || string.IsNullOrWhiteSpace(userEmail))
             {
-                var id = queue.Dequeue();
-                if (!result.Add(id))
-                {
-                    continue;
-                }
-                if (childrenByParent.TryGetValue(id, out var children))
-                {
-                    foreach (var childId in children)
-                    {
-                        queue.Enqueue(childId);
-                    }
-                }
+                return false;
             }
-            return result;
+
+            var ancestors = _taskRepository.GetAncestors(rootElementId);
+            if (ancestors.Count == 0 || ancestors.Any(a => a.Status == (int)Status.Deleted))
+            {
+                return false;
+            }
+
+            var nullParentIds = ancestors
+                .Where(a => a.ParentId == null)
+                .Select(a => a.ElementId)
+                .ToHashSet();
+
+            bool isOwned = ancestors.Any(u =>
+                u.Type == (int)ElementType.User &&
+                string.Equals(u.Name, userEmail, StringComparison.OrdinalIgnoreCase) &&
+                u.ParentId.HasValue &&
+                nullParentIds.Contains(u.ParentId.Value));
+
+            if (!isOwned)
+            {
+                return false;
+            }
+
+            var ordered = ancestors.OrderBy(a => a.Depth).ToList();
+            if (ordered[0].Type == (int)ElementType.User)
+            {
+                pathPrefix = string.Empty;
+                return true;
+            }
+
+            var segments = new List<string>();
+            foreach (var ancestor in ordered)
+            {
+                if (ancestor.Type == (int)ElementType.User)
+                {
+                    break;
+                }
+                segments.Add(ancestor.Name ?? string.Empty);
+            }
+            segments.Reverse();
+
+            pathPrefix = string.Join(" / ", segments);
+            return true;
+        }
+
+        private static string ResolvePath(
+            int elementId,
+            Dictionary<int, (int? ParentId, string Name, int Type)> nodeMap,
+            int anchorId,
+            string anchorPathPrefix,
+            Dictionary<int, string> cache)
+        {
+            if (cache.TryGetValue(elementId, out var cached))
+            {
+                return cached;
+            }
+
+            var segments = new List<string>();
+            var visited = new HashSet<int>();
+            int? currentId = elementId;
+            string prefix = null;
+
+            while (currentId.HasValue && visited.Add(currentId.Value) && nodeMap.TryGetValue(currentId.Value, out var node))
+            {
+                if (currentId.Value == anchorId)
+                {
+                    if (node.Type != (int)ElementType.User)
+                    {
+                        prefix = anchorPathPrefix;
+                    }
+                    break;
+                }
+
+                if (node.Type == (int)ElementType.User)
+                {
+                    break;
+                }
+
+                segments.Add(node.Name ?? string.Empty);
+                currentId = node.ParentId;
+            }
+
+            segments.Reverse();
+            string resolved;
+            if (!string.IsNullOrEmpty(prefix))
+            {
+                resolved = segments.Count > 0 ? $"{prefix} / {string.Join(" / ", segments)}" : prefix;
+            }
+            else if (segments.Count > 0)
+            {
+                resolved = string.Join(" / ", segments);
+            }
+            else
+            {
+                resolved = nodeMap.TryGetValue(elementId, out var self) ? (self.Name ?? string.Empty) : string.Empty;
+            }
+
+            cache[elementId] = resolved;
+            return resolved;
         }
 
         private static string NormalizeForSearch(string input)

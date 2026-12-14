@@ -20,6 +20,7 @@
     <None Remove="Scripts\013.AddUserMalgorzata.sql" />
     <None Remove="Scripts\014.JournalIntegration.sql" />
     <None Remove="Scripts\015.McpOAuth.sql" />
+    <None Remove="Scripts\016.ElementParentIdIndex.sql" />
     <None Remove="Scripts\201.DataMigration-Function.sql" />
     <None Remove="Scripts\202.DataMigrationSlate2Plate1.sql" />
     <None Remove="Scripts\203.DataMigrationSlate2PlateDetails1.sql" />
@@ -43,6 +44,7 @@
     <EmbeddedResource Include="Scripts\013.AddUserMalgorzata.sql" />
     <EmbeddedResource Include="Scripts\014.JournalIntegration.sql" />
     <EmbeddedResource Include="Scripts\015.McpOAuth.sql" />
+    <EmbeddedResource Include="Scripts\016.ElementParentIdIndex.sql" />
   </ItemGroup>
 
   <ItemGroup>
