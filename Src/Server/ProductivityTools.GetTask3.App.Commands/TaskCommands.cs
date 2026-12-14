@@ -19,19 +19,22 @@ namespace ProductivityTools.GetTask3.App.Commands
     {
         int Add(string name, string details, string detailsType, int? bagId, bool finished);
         AddToInboxCommandResult AddToInbox(AddToInboxRequest request, string userEmail);
+        CreateElementForUserResult CreateElement(CreateElementForUserRequest request, string userEmail);
+        ElementMutationResult Update(int elementId, string name, Func<string, string, string> detailsBuilder, string userEmail);
         void AddBag(string bagName, string details, string detailsType, int? bagId);
-        void Finish(int elementId);
-        void Start(int elementId);
-        void ChangeType(int elementId, CoreObjects.ElementType type);
-        void SetInboxName(int elementId, string inboxName);
-        void ClearInboxName(int elementId);
+        ElementMutationResult Finish(int elementId, string userEmail);
+        ElementMutationResult Start(int elementId, string userEmail);
+        ElementMutationResult ChangeType(int elementId, CoreObjects.ElementType type, string userEmail);
+        ElementMutationResult SetInboxName(int elementId, string inboxName, string userEmail);
+        ElementMutationResult ClearInboxName(int elementId, string userEmail);
 
-        void Undone(int elementId);
-        void Delay(int elementId, DateTime dateTime);
-        void Remove(int elementId);
+        ElementMutationResult Undone(int elementId, string userEmail);
+        ElementMutationResult Delay(int elementId, DateTime dateTime, string userEmail);
+        ElementMutationResult Remove(int elementId, string userEmail);
         void AddToTomato(List<int> elementIds, string userName);
         void AddToTomato(string name, string details, int parentId);
         void FinishTomato(bool finishAlsoTasks, string userName);
+        ElementMutationResult Move(int elementId, int targetParentId, string userEmail);
         void Move(int[] elementIds, int target, string userName);
 
         void Save(int parentId, int elementId, string name, string details, string detailsType, string userName);
@@ -59,6 +62,7 @@ namespace ProductivityTools.GetTask3.App.Commands
         }
 
         private const int MaxTaskNameLength = 250;
+        private const int MaxInboxNameLength = 100;
         private const int MaxExternalIdLength = 128;
         private const int MaxSourceUrlLength = 500;
         private const int MaxDetailsTypeLength = 10;
@@ -172,6 +176,412 @@ namespace ProductivityTools.GetTask3.App.Commands
             });
         }
 
+        public CreateElementForUserResult CreateElement(CreateElementForUserRequest request, string userEmail)
+        {
+            if (request == null)
+            {
+                throw new ArgumentNullException(nameof(request));
+            }
+
+            var trimmedName = request.Name?.Trim();
+            if (string.IsNullOrEmpty(trimmedName))
+            {
+                throw new ArgumentException("Task name cannot be empty.", nameof(request));
+            }
+
+            var safeName = TruncateSafely(trimmedName, MaxTaskNameLength);
+            var detailsType = string.IsNullOrWhiteSpace(request.DetailsType) ? "Slate" : request.DetailsType.Trim();
+            if (detailsType.Length > MaxDetailsTypeLength)
+            {
+                detailsType = detailsType.Substring(0, MaxDetailsTypeLength);
+            }
+
+            var details = string.IsNullOrWhiteSpace(request.Details)
+                ? BuildDefaultPlateDetails(safeName)
+                : request.Details;
+
+            if (request.InboxElementId.HasValue && !request.IsBag)
+            {
+                var cmdResult = AddToInbox(new AddToInboxRequest
+                {
+                    InboxElementId = request.InboxElementId.Value,
+                    Name = safeName,
+                    Details = details,
+                    DetailsType = detailsType,
+                    ExternalId = request.ExternalId,
+                    SourceUrl = request.SourceUrl
+                }, userEmail);
+
+                if (cmdResult.Outcome != AddToInboxOutcome.Success)
+                {
+                    throw MapAddToInboxFailure(cmdResult);
+                }
+
+                return new CreateElementForUserResult
+                {
+                    ElementId = cmdResult.Response.ElementId,
+                    ParentId = cmdResult.Response.ParentId,
+                    InboxName = cmdResult.Response.InboxName,
+                    Name = safeName,
+                    Type = CoreObjects.ElementType.Task.ToString(),
+                    Status = ((Status)cmdResult.Response.Status).ToString(),
+                    AlreadyExisted = cmdResult.Response.AlreadyExisted
+                };
+            }
+
+            var cleanExternalId = string.IsNullOrWhiteSpace(request.ExternalId) ? null : request.ExternalId.Trim();
+            if (cleanExternalId != null && cleanExternalId.Length > MaxExternalIdLength)
+            {
+                throw new ArgumentException($"externalId must not exceed {MaxExternalIdLength} characters.", nameof(request));
+            }
+
+            var cleanSourceUrl = string.IsNullOrWhiteSpace(request.SourceUrl) ? null : request.SourceUrl.Trim();
+            if (cleanSourceUrl != null && cleanSourceUrl.Length > MaxSourceUrlLength)
+            {
+                throw new ArgumentException($"sourceUrl must not exceed {MaxSourceUrlLength} characters.", nameof(request));
+            }
+
+            if (cleanExternalId != null)
+            {
+                var existing = _taskUnitOfWork.TaskRepository.GetByExternalIdNoTracking(cleanExternalId);
+                if (existing != null)
+                {
+                    var existingOwnership = _taskUnitOfWork.TaskRepository.CheckOwnership(existing.ElementId, userEmail);
+                    if (!existingOwnership.IsOwned)
+                    {
+                        throw new InvalidOperationException("EXTERNAL_ID_CONFLICT: An element with the provided externalId already exists.");
+                    }
+
+                    var existingParent = existing.ParentId.HasValue
+                        ? _taskUnitOfWork.TaskRepository.GetByIdNoTracking(existing.ParentId.Value)
+                        : null;
+
+                    return new CreateElementForUserResult
+                    {
+                        ElementId = existing.ElementId,
+                        ParentId = existing.ParentId,
+                        InboxName = string.IsNullOrWhiteSpace(existingParent?.InboxName) ? null : existingParent.InboxName.Trim(),
+                        Name = existing.Name,
+                        Type = existing.Type.ToString(),
+                        Status = existing.Status.ToString(),
+                        AlreadyExisted = true
+                    };
+                }
+            }
+
+            Infrastructure.Element targetParent;
+            int? requestedParentId = request.ParentId ?? request.InboxElementId;
+            if (requestedParentId.HasValue)
+            {
+                if (requestedParentId.Value <= 0)
+                {
+                    throw new ArgumentException("Valid parentId is required.", nameof(request));
+                }
+                targetParent = RequireOwnedNonDeletedElement(requestedParentId.Value, userEmail, allowUserRoot: true);
+            }
+            else
+            {
+                targetParent = _taskUnitOfWork.TaskRepository.GetUserRootNoTracking(userEmail)
+                    ?? throw new UnauthorizedAccessException($"User '{userEmail}' is not registered in GetTask3.");
+            }
+
+            var elementType = request.IsBag ? CoreObjects.ElementType.TaskBag : CoreObjects.ElementType.Task;
+            var domain = new Domain.Element(safeName, details, detailsType, elementType, targetParent.ElementId);
+            domain.SetExternalSource(cleanExternalId, cleanSourceUrl);
+
+            var entity = _mapper.Map<Infrastructure.Element>(domain);
+            _taskUnitOfWork.TaskRepository.AddDirect(entity);
+
+            try
+            {
+                _taskUnitOfWork.Commit();
+            }
+            catch (DbUpdateException) when (cleanExternalId != null)
+            {
+                _taskUnitOfWork.RejectChanges();
+                var raced = _taskUnitOfWork.TaskRepository.GetByExternalIdNoTracking(cleanExternalId);
+                if (raced != null && _taskUnitOfWork.TaskRepository.CheckOwnership(raced.ElementId, userEmail).IsOwned)
+                {
+                    return new CreateElementForUserResult
+                    {
+                        ElementId = raced.ElementId,
+                        ParentId = raced.ParentId,
+                        Name = raced.Name,
+                        Type = raced.Type.ToString(),
+                        Status = raced.Status.ToString(),
+                        AlreadyExisted = true
+                    };
+                }
+                throw;
+            }
+
+            return new CreateElementForUserResult
+            {
+                ElementId = entity.ElementId,
+                ParentId = targetParent.ElementId,
+                InboxName = string.IsNullOrWhiteSpace(targetParent.InboxName) ? null : targetParent.InboxName.Trim(),
+                Name = entity.Name,
+                Type = entity.Type.ToString(),
+                Status = entity.Status.ToString(),
+                AlreadyExisted = false
+            };
+        }
+
+        public ElementMutationResult Update(int elementId, string name, Func<string, string, string> detailsBuilder, string userEmail)
+        {
+            var existing = RequireOwnedNonDeletedElement(elementId, userEmail, allowUserRoot: false);
+            var resolvedName = !string.IsNullOrWhiteSpace(name)
+                ? TruncateSafely(name.Trim(), MaxTaskNameLength)
+                : existing.Name;
+
+            var updatedDetails = detailsBuilder != null
+                ? detailsBuilder(resolvedName, existing.Details)
+                : existing.Details;
+
+            var domain = _mapper.Map<Domain.Element>(existing);
+            domain.Update(existing.ParentId.Value, resolvedName, updatedDetails, "Slate");
+            var updated = _mapper.Map<Infrastructure.Element>(domain);
+
+            _taskUnitOfWork.TaskRepository.UpdateDirect(updated);
+            _taskUnitOfWork.Commit();
+
+            return MapMutationResult(updated);
+        }
+
+        public ElementMutationResult Start(int elementId, string userEmail)
+        {
+            var existing = RequireOwnedNonDeletedElement(elementId, userEmail, allowUserRoot: false);
+            var domain = _mapper.Map<Domain.Element>(existing);
+            domain.Start(_dateTime.Now);
+            var updated = _mapper.Map<Infrastructure.Element>(domain);
+
+            _taskUnitOfWork.TaskRepository.UpdateDirect(updated);
+            _taskUnitOfWork.Commit();
+
+            return MapMutationResult(updated);
+        }
+
+        public ElementMutationResult Finish(int elementId, string userEmail)
+        {
+            var existing = RequireOwnedNonDeletedElement(elementId, userEmail, allowUserRoot: false);
+            var domain = _mapper.Map<Domain.Element>(existing);
+            domain.Finish(_dateTime.Now);
+            var updated = _mapper.Map<Infrastructure.Element>(domain);
+
+            _taskUnitOfWork.TaskRepository.UpdateDirect(updated);
+            _taskUnitOfWork.Commit();
+
+            return MapMutationResult(updated);
+        }
+
+        public ElementMutationResult Undone(int elementId, string userEmail)
+        {
+            var existing = RequireOwnedNonDeletedElement(elementId, userEmail, allowUserRoot: false);
+            var domain = _mapper.Map<Domain.Element>(existing);
+            domain.Undone();
+            var updated = _mapper.Map<Infrastructure.Element>(domain);
+
+            _taskUnitOfWork.TaskRepository.UpdateDirect(updated);
+            _taskUnitOfWork.Commit();
+
+            return MapMutationResult(updated);
+        }
+
+        public ElementMutationResult Delay(int elementId, DateTime initializationDate, string userEmail)
+        {
+            var existing = RequireOwnedNonDeletedElement(elementId, userEmail, allowUserRoot: false);
+            var domain = _mapper.Map<Domain.Element>(existing);
+            domain.Delay(initializationDate);
+            var updated = _mapper.Map<Infrastructure.Element>(domain);
+
+            _taskUnitOfWork.TaskRepository.UpdateDirect(updated);
+            _taskUnitOfWork.Commit();
+
+            return MapMutationResult(updated);
+        }
+
+        public ElementMutationResult Move(int elementId, int targetParentId, string userEmail)
+        {
+            var targetParent = ValidateMoveTarget(targetParentId, userEmail);
+            var (updated, previousParentId) = PrepareMove(elementId, targetParent, userEmail);
+
+            _taskUnitOfWork.TaskRepository.UpdateDirect(updated);
+            _taskUnitOfWork.Commit();
+
+            var result = MapMutationResult(updated);
+            result.PreviousParentId = previousParentId;
+            return result;
+        }
+
+        public void Move(int[] elementIds, int target, string userName)
+        {
+            if (elementIds == null || elementIds.Length == 0)
+            {
+                return;
+            }
+
+            var targetParent = ValidateMoveTarget(target, userName);
+            foreach (var elementId in elementIds.Distinct())
+            {
+                var (updated, _) = PrepareMove(elementId, targetParent, userName);
+                _taskUnitOfWork.TaskRepository.UpdateDirect(updated);
+            }
+
+            _taskUnitOfWork.Commit();
+        }
+
+        private Infrastructure.Element ValidateMoveTarget(int targetParentId, string userEmail)
+        {
+            if (targetParentId <= 0)
+            {
+                throw new ArgumentException("Valid targetParentId is required.", nameof(targetParentId));
+            }
+
+            return RequireOwnedNonDeletedElement(targetParentId, userEmail, allowUserRoot: true);
+        }
+
+        private (Infrastructure.Element Updated, int? PreviousParentId) PrepareMove(int elementId, Infrastructure.Element targetParent, string userEmail)
+        {
+            var existing = RequireOwnedNonDeletedElement(elementId, userEmail, allowUserRoot: false);
+
+            if (existing.ElementId == targetParent.ElementId ||
+                _taskUnitOfWork.TaskRepository.IsSelfOrDescendant(targetParent.ElementId, existing.ElementId))
+            {
+                throw new InvalidOperationException("Cannot move an element onto itself or one of its descendants.");
+            }
+
+            var previousParentId = existing.ParentId;
+            var domain = _mapper.Map<Domain.Element>(existing);
+            domain.ChangeParent(targetParent.ElementId);
+            var updated = _mapper.Map<Infrastructure.Element>(domain);
+            return (updated, previousParentId);
+        }
+
+        public ElementMutationResult Remove(int elementId, string userEmail)
+        {
+            var existing = RequireOwnedNonDeletedElement(elementId, userEmail, allowUserRoot: false);
+            var domain = _mapper.Map<Domain.Element>(existing);
+            domain.Delete();
+            var updated = _mapper.Map<Infrastructure.Element>(domain);
+
+            _taskUnitOfWork.TaskRepository.UpdateDirect(updated);
+            _taskUnitOfWork.Commit();
+
+            return MapMutationResult(updated);
+        }
+
+        public ElementMutationResult ChangeType(int elementId, CoreObjects.ElementType type, string userEmail)
+        {
+            if (type == CoreObjects.ElementType.NotDefined || type == CoreObjects.ElementType.User)
+            {
+                throw new ArgumentException("Type must be one of: 'Task', 'TaskBag', 'TaskList'.", nameof(type));
+            }
+
+            var existing = RequireOwnedNonDeletedElement(elementId, userEmail, allowUserRoot: false);
+            var domain = _mapper.Map<Domain.Element>(existing);
+            domain.ChangeType(type);
+            var updated = _mapper.Map<Infrastructure.Element>(domain);
+
+            _taskUnitOfWork.TaskRepository.UpdateDirect(updated);
+            _taskUnitOfWork.Commit();
+
+            return MapMutationResult(updated);
+        }
+
+        public ElementMutationResult SetInboxName(int elementId, string inboxName, string userEmail)
+        {
+            var trimmed = inboxName?.Trim();
+            if (string.IsNullOrEmpty(trimmed))
+            {
+                throw new ArgumentException("inboxName cannot be empty. Use ClearInboxName to remove an inbox name.", nameof(inboxName));
+            }
+            if (trimmed.Length > MaxInboxNameLength)
+            {
+                throw new ArgumentException($"inboxName must not exceed {MaxInboxNameLength} characters.", nameof(inboxName));
+            }
+
+            var existing = RequireOwnedNonDeletedElement(elementId, userEmail, allowUserRoot: true);
+            var domain = _mapper.Map<Domain.Element>(existing);
+            domain.SetInboxName(trimmed);
+            var updated = _mapper.Map<Infrastructure.Element>(domain);
+
+            _taskUnitOfWork.TaskRepository.UpdateDirect(updated);
+            _taskUnitOfWork.Commit();
+
+            return MapMutationResult(updated);
+        }
+
+        public ElementMutationResult ClearInboxName(int elementId, string userEmail)
+        {
+            var existing = RequireOwnedNonDeletedElement(elementId, userEmail, allowUserRoot: true);
+            var domain = _mapper.Map<Domain.Element>(existing);
+            domain.ClearInboxName();
+            var updated = _mapper.Map<Infrastructure.Element>(domain);
+
+            _taskUnitOfWork.TaskRepository.UpdateDirect(updated);
+            _taskUnitOfWork.Commit();
+
+            return MapMutationResult(updated);
+        }
+
+        private Infrastructure.Element RequireOwnedNonDeletedElement(int elementId, string userEmail, bool allowUserRoot)
+        {
+            if (elementId <= 0)
+            {
+                throw new ArgumentException("Valid elementId is required.", nameof(elementId));
+            }
+
+            var element = _taskUnitOfWork.TaskRepository.GetByIdNoTracking(elementId);
+            if (element == null)
+            {
+                throw new KeyNotFoundException($"Element {elementId} was not found.");
+            }
+
+            var ownership = _taskUnitOfWork.TaskRepository.CheckOwnership(element.ElementId, userEmail);
+            if (!ownership.IsOwned)
+            {
+                throw new UnauthorizedAccessException($"User does not have access to element {elementId}.");
+            }
+
+            if (element.Status == Status.Deleted || ownership.HasDeletedAncestor)
+            {
+                throw new KeyNotFoundException($"Element {elementId} has been deleted.");
+            }
+
+            if (!allowUserRoot && (element.Type == CoreObjects.ElementType.User || element.ParentId == null))
+            {
+                throw new InvalidOperationException("This operation cannot be performed on the root user node.");
+            }
+
+            return element;
+        }
+
+        private static Exception MapAddToInboxFailure(AddToInboxCommandResult result)
+        {
+            var msg = $"{result.ErrorCode}: {result.ErrorMessage}";
+            return result.Outcome switch
+            {
+                AddToInboxOutcome.Forbidden => new UnauthorizedAccessException(msg),
+                AddToInboxOutcome.InboxDeleted => new KeyNotFoundException(msg),
+                AddToInboxOutcome.InboxCleared => new InvalidOperationException(msg),
+                AddToInboxOutcome.ExternalIdConflict => new InvalidOperationException(msg),
+                _ => new ArgumentException(msg)
+            };
+        }
+
+        private static ElementMutationResult MapMutationResult(Infrastructure.Element entity) => new ElementMutationResult
+        {
+            ElementId = entity.ElementId,
+            ParentId = entity.ParentId,
+            Name = entity.Name,
+            Type = entity.Type.ToString(),
+            Status = entity.Status.ToString(),
+            InboxName = string.IsNullOrWhiteSpace(entity.InboxName) ? null : entity.InboxName.Trim(),
+            Initialization = entity.Initialization,
+            Started = entity.Started,
+            Finished = entity.Finished
+        };
+
         private AddToInboxCommandResult TryBuildExistingExternalIdResult(string externalId, int requestedInboxElementId, string userEmail)
         {
             var existing = _taskUnitOfWork.TaskRepository.GetByExternalIdNoTracking(externalId);
@@ -239,95 +649,6 @@ namespace ProductivityTools.GetTask3.App.Commands
             _taskUnitOfWork.TaskRepository.Add(d);
             _taskUnitOfWork.Commit();
             return d.ElementId;
-        }
-
-        public void Finish(int elementId)
-        {
-            var element = _taskUnitOfWork.TaskRepository.Get(elementId);
-            var domain = _mapper.Map<Domain.Element>(element);
-            domain.Finish(_dateTime.Now);
-            element = _mapper.Map<Infrastructure.Element>(domain);
-            _taskUnitOfWork.TaskRepository.Update(element);
-            _taskUnitOfWork.Commit();
-        }
-
-        public void Start(int elementId)
-        {
-            var element = _taskUnitOfWork.TaskRepository.Get(elementId);
-            Domain.Element d = _mapper.Map<Domain.Element>(element);
-
-            d.Start(_dateTime.Now);
-            element = _mapper.Map<Infrastructure.Element>(d);
-
-            _taskUnitOfWork.TaskRepository.Update(element);
-            _taskUnitOfWork.Commit();
-        }
-
-        public void ChangeType(int elementId, CoreObjects.ElementType elementType)
-        {
-            var element = _taskUnitOfWork.TaskRepository.Get(elementId);
-            Domain.Element d = _mapper.Map<Domain.Element>(element);
-            d.ChangeType(elementType);
-            element = _mapper.Map<Infrastructure.Element>(d);
-
-            _taskUnitOfWork.TaskRepository.Update(element);
-            _taskUnitOfWork.Commit();
-        }
-
-        public void SetInboxName(int elementId, string inboxName)
-        {
-            var element = _taskUnitOfWork.TaskRepository.Get(elementId);
-            Domain.Element d = _mapper.Map<Domain.Element>(element);
-            d.SetInboxName(inboxName);
-            element = _mapper.Map<Infrastructure.Element>(d);
-
-            _taskUnitOfWork.TaskRepository.Update(element);
-            _taskUnitOfWork.Commit();
-        }
-
-        public void ClearInboxName(int elementId)
-        {
-            var element = _taskUnitOfWork.TaskRepository.Get(elementId);
-            Domain.Element d = _mapper.Map<Domain.Element>(element);
-            d.ClearInboxName();
-            element = _mapper.Map<Infrastructure.Element>(d);
-
-            _taskUnitOfWork.TaskRepository.Update(element);
-            _taskUnitOfWork.Commit();
-        }
-
-        public void Undone(int elementId)
-        {
-            var element = _taskUnitOfWork.TaskRepository.Get(elementId);
-            Domain.Element d = _mapper.Map<Domain.Element>(element);
-            d.Undone();
-            element = _mapper.Map<Infrastructure.Element>(d);
-            _taskUnitOfWork.TaskRepository.Update(element);
-            _taskUnitOfWork.Commit();
-        }
-
-        public void Delay(int elementId, DateTime initializationDate)
-        {
-            var element = _taskUnitOfWork.TaskRepository.Get(elementId);
-            Domain.Element d = _mapper.Map<Domain.Element>(element);
-
-            d.Delay(initializationDate);
-            element = _mapper.Map<Infrastructure.Element>(d);
-
-            _taskUnitOfWork.TaskRepository.Update(element);
-            _taskUnitOfWork.Commit();
-        }
-
-        public void Remove(int elementId)
-        {
-            var element = _taskUnitOfWork.TaskRepository.Get(elementId);
-            Domain.Element d = _mapper.Map<Domain.Element>(element);
-
-            d.Delete();
-            element = _mapper.Map<Infrastructure.Element>(d);
-
-            _taskUnitOfWork.TaskRepository.Update(element);
-            _taskUnitOfWork.Commit();
         }
 
         public void AddToTomato(List<int> elementIds, string userName)
@@ -402,30 +723,28 @@ namespace ProductivityTools.GetTask3.App.Commands
             _taskUnitOfWork.Commit();
         }
 
-        public void Move(int[] elementIds, int target, string userName)
-        {
-            var elements = _taskUnitOfWork.TaskRepository.GetElements(elementIds.ToList(), userName);
-            foreach (Infrastructure.Element element in elements)
-            {
-                var domain = _mapper.Map<Domain.Element>(element);
-                domain.ChangeParent(target);
-                var dbupdate = _mapper.Map<Infrastructure.Element>(domain);
-                _taskUnitOfWork.TaskRepository.Update(dbupdate);
-            }
-
-            _taskUnitOfWork.Commit();
-
-        }
-
         public void Save(int parentId, int elementId, string name, string details, string detailsType, string userName)
         {
+            var existing = RequireOwnedNonDeletedElement(elementId, userName, allowUserRoot: true);
+            if (existing.ParentId.HasValue && parentId != existing.ParentId.Value)
+            {
+                if (existing.Type == CoreObjects.ElementType.User || existing.ParentId == null)
+                {
+                    throw new InvalidOperationException("Cannot move the root user node.");
+                }
+                var targetParent = ValidateMoveTarget(parentId, userName);
+                if (existing.ElementId == targetParent.ElementId ||
+                    _taskUnitOfWork.TaskRepository.IsSelfOrDescendant(targetParent.ElementId, existing.ElementId))
+                {
+                    throw new InvalidOperationException("Cannot move an element onto itself or one of its descendants.");
+                }
+            }
 
-            Infrastructure.Element element = _taskUnitOfWork.TaskRepository.GetElements(new List<int> { elementId }, userName).Single(); ;
-            Domain.Element el = _mapper.Map<Domain.Element>(element);
-            el.Update(parentId, name, details, detailsType);
-            element = _mapper.Map<Infrastructure.Element>(el);
-            Infrastructure.Element d = _mapper.Map<Infrastructure.Element>(element);
-            _taskUnitOfWork.TaskRepository.Update(d);
+            var safeName = name != null ? TruncateSafely(name, MaxTaskNameLength) : existing.Name;
+            Domain.Element el = _mapper.Map<Domain.Element>(existing);
+            el.Update(parentId, safeName, details, detailsType);
+            Infrastructure.Element updated = _mapper.Map<Infrastructure.Element>(el);
+            _taskUnitOfWork.TaskRepository.UpdateDirect(updated);
             _taskUnitOfWork.Commit();
         }
     }

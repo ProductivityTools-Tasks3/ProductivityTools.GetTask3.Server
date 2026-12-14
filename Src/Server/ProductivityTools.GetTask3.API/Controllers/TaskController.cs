@@ -127,7 +127,7 @@ namespace ProductivityTools.GetTask3.API.Controllers
         [Authorize]
         public void Finish([FromBody] FinishRequest request)
         {
-            Commands.Finish(request.ElementId);
+            Commands.Finish(request.ElementId, base.UserEmail);
         }
 
 
@@ -136,7 +136,7 @@ namespace ProductivityTools.GetTask3.API.Controllers
         [Authorize]
         public void Start([FromBody] StartRequest request)
         {
-            Commands.Start(request.ElementId);
+            Commands.Start(request.ElementId, base.UserEmail);
         }
 
         [HttpPost]
@@ -145,7 +145,7 @@ namespace ProductivityTools.GetTask3.API.Controllers
         public bool ChangeType([FromBody] ChangeTypeRequest request)
         {
             ElementType type=(ElementType)Enum.Parse(typeof(ElementType), request.Type);
-            Commands.ChangeType(request.ElementId, type);
+            Commands.ChangeType(request.ElementId, type, base.UserEmail);
             return true;
         }
 
@@ -154,7 +154,7 @@ namespace ProductivityTools.GetTask3.API.Controllers
         [Authorize]
         public void SetInboxName([FromBody] SetInboxNameRequest request)
         {
-            Commands.SetInboxName(request.ElementId, request.InboxName);
+            Commands.SetInboxName(request.ElementId, request.InboxName, base.UserEmail);
         }
 
         [HttpPost]
@@ -162,7 +162,7 @@ namespace ProductivityTools.GetTask3.API.Controllers
         [Authorize]
         public void ClearInboxName([FromBody] ClearInboxNameRequest request)
         {
-            Commands.ClearInboxName(request.ElementId);
+            Commands.ClearInboxName(request.ElementId, base.UserEmail);
         }
 
 
@@ -171,7 +171,7 @@ namespace ProductivityTools.GetTask3.API.Controllers
         [Authorize]
         public void Undone([FromBody] UndoneRequest request)
         {
-            Commands.Undone(request.ElementId);
+            Commands.Undone(request.ElementId, base.UserEmail);
         }
 
         [HttpPost]
@@ -179,7 +179,7 @@ namespace ProductivityTools.GetTask3.API.Controllers
         [Authorize]
         public void Delay([FromBody] DelayItemRequest delayItem)
         {
-            Commands.Delay(delayItem.ElementId, delayItem.InitializationDate);
+            Commands.Delay(delayItem.ElementId, delayItem.InitializationDate, base.UserEmail);
         }
 
         [HttpPost]
@@ -187,7 +187,7 @@ namespace ProductivityTools.GetTask3.API.Controllers
         [Route(Consts.Remove)]
         public IActionResult Remove([FromBody] RemoveRequest removeRequest)
         {
-            Commands.Remove(removeRequest.ElementId);
+            Commands.Remove(removeRequest.ElementId, base.UserEmail);
             return Ok();
         }
 

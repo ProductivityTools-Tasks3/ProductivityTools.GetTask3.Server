@@ -8,6 +8,7 @@ using ProductivityTools.GetTask3.API.Controllers;
 using ProductivityTools.GetTask3.App.Commands;
 using ProductivityTools.GetTask3.App.Commands.Models;
 using ProductivityTools.GetTask3.App.Queries;
+using ProductivityTools.GetTask3.Contract.Requests;
 using ProductivityTools.GetTask3.CoreObjects;
 using ProductivityTools.GetTask3.CoreObjects.Tomato;
 using ProductivityTools.GetTask3.Infrastructure;
@@ -53,7 +54,7 @@ namespace ProductivityTools.GetTask3.Ifrastructure.Tests
             var dateTime = new DateTimePT();
             var repository = new TaskRepository(context, mapper, dateTime);
             var unitOfWork = new TaskUnitOfWork(context, repository, null, null);
-            var queries = new TaskQueries(repository, null, mapper);
+            var queries = new TaskQueries(repository, null, mapper, dateTime);
             var commands = new TaskCommands(unitOfWork, dateTime, mapper);
 
             var ids = SeedTree(context, mapper);
@@ -481,6 +482,70 @@ namespace ProductivityTools.GetTask3.Ifrastructure.Tests
                 Assert.AreEqual(racingUow.InsertedByRaceElementId, cmdResult.Response.ElementId);
                 Assert.AreEqual("iPawelPC", cmdResult.Response.InboxName);
                 Assert.IsTrue(racingUow.RejectChangesCalled);
+            }
+        }
+
+        [TestMethod]
+        public void TaskController_UnifiedCommands_EnforceOwnershipAndPreserveHttpResponses()
+        {
+            var (context, _, controller, ids) = CreateTestHarness(UserA);
+            using (context)
+            {
+                // Create a task under UserA's inbox
+                var addResult = controller.AddToInbox(new AddToInboxRequest
+                {
+                    InboxElementId = ids.UserAInboxId,
+                    Name = "Controller Task"
+                }) as OkObjectResult;
+                Assert.IsNotNull(addResult);
+                var taskId = ((AddToInboxResponse)addResult.Value).ElementId;
+
+                // Happy path for UserA on all unified TaskController mutation endpoints
+                controller.Start(new StartRequest { ElementId = taskId });
+                Assert.AreEqual(Status.InProgress, context.Element.AsNoTracking().Single(e => e.ElementId == taskId).Status);
+
+                controller.Finish(new FinishRequest { ElementId = taskId });
+                Assert.AreEqual(Status.Finished, context.Element.AsNoTracking().Single(e => e.ElementId == taskId).Status);
+
+                controller.Undone(new UndoneRequest { ElementId = taskId });
+                Assert.AreEqual(Status.New, context.Element.AsNoTracking().Single(e => e.ElementId == taskId).Status);
+
+                var futureDate = new DateTime(2027, 3, 10);
+                controller.Delay(new DelayItemRequest { ElementId = taskId, InitializationDate = futureDate });
+                Assert.AreEqual(futureDate, context.Element.AsNoTracking().Single(e => e.ElementId == taskId).Initialization);
+
+                Assert.IsTrue(controller.ChangeType(new ChangeTypeRequest { ElementId = taskId, Type = "TaskBag" }));
+                Assert.AreEqual(ElementType.TaskBag, context.Element.AsNoTracking().Single(e => e.ElementId == taskId).Type);
+
+                controller.SetInboxName(new SetInboxNameRequest { ElementId = taskId, InboxName = "NewInbox" });
+                Assert.AreEqual("NewInbox", context.Element.AsNoTracking().Single(e => e.ElementId == taskId).InboxName);
+
+                controller.ClearInboxName(new ClearInboxNameRequest { ElementId = taskId });
+                Assert.IsNull(context.Element.AsNoTracking().Single(e => e.ElementId == taskId).InboxName);
+
+                controller.Move(new MoveRequest { ElementIds = new[] { taskId }, Target = ids.UserAMainBagId });
+                Assert.AreEqual(ids.UserAMainBagId, context.Element.AsNoTracking().Single(e => e.ElementId == taskId).ParentId);
+
+                controller.Save(new UpdateRequest
+                {
+                    ElementId = taskId,
+                    ParentId = ids.UserAMainBagId,
+                    Name = "Updated Controller Task",
+                    Details = "[{\"type\":\"title\",\"children\":[{\"text\":\"Updated Controller Task\"}]}]",
+                    DetailsType = "Slate"
+                });
+                Assert.AreEqual("Updated Controller Task", context.Element.AsNoTracking().Single(e => e.ElementId == taskId).Name);
+
+                var removeResult = controller.Remove(new RemoveRequest { ElementId = taskId }) as OkResult;
+                Assert.IsNotNull(removeResult);
+                Assert.AreEqual(Status.Deleted, context.Element.AsNoTracking().Single(e => e.ElementId == taskId).Status);
+
+                // Cross-user ownership & root/cycle guards now protect TaskController too
+                Assert.ThrowsException<UnauthorizedAccessException>(() => controller.Finish(new FinishRequest { ElementId = ids.UserBInboxId }));
+                Assert.ThrowsException<UnauthorizedAccessException>(() => controller.Remove(new RemoveRequest { ElementId = ids.UserBInboxId }));
+                Assert.ThrowsException<UnauthorizedAccessException>(() => controller.Move(new MoveRequest { ElementIds = new[] { ids.UserBInboxId }, Target = ids.UserAMainBagId }));
+                Assert.ThrowsException<InvalidOperationException>(() => controller.Finish(new FinishRequest { ElementId = ids.UserAId }));
+                Assert.ThrowsException<InvalidOperationException>(() => controller.Move(new MoveRequest { ElementIds = new[] { ids.UserAMainBagId }, Target = ids.UserAInboxId }));
             }
         }
 

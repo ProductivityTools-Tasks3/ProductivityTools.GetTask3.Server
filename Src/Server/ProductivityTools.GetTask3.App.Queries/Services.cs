@@ -1,4 +1,5 @@
 ﻿using Microsoft.Extensions.DependencyInjection;
+using ProductivityTools.DateTimeTools;
 using ProductivityTools.GetTask3.Infrastructure;
 using ProductivityTools.GetTask3.Infrastructure.Repositories;
 using System;
@@ -14,6 +15,7 @@ namespace ProductivityTools.GetTask3.App.Queries
             services.AddScoped<ITaskQueries, TaskQueries>();
             services.AddScoped<IDefinedTaskQueries, DefinedTaskQueries>();
             services.AddScoped<IDebugQueries, DebugQueries>();
+            services.AddScoped<IDateTimePT, DateTimePT>();
 
             services.ConfigureInfrastructureServices();
             return services;

@@ -25,9 +25,14 @@ namespace ProductivityTools.GetTask3.Infrastructure.Repositories
         List<Element> GetTaskBags(int? rootId);
         List<InboxItem> GetInboxesForUser(string userEmail);
         ElementOwnershipCheck CheckOwnership(int elementId, string userEmail);
+        Infrastructure.Element GetUserRootNoTracking(string userEmail);
+        List<UserElementRow> GetAllNonDeletedElementsForUser(string userEmail);
+        UserElementRow GetElementWithPathForUser(int elementId, string userEmail);
+        bool IsSelfOrDescendant(int candidateDescendantId, int ancestorId);
         Infrastructure.Element GetByIdNoTracking(int elementId);
         Infrastructure.Element GetByExternalIdNoTracking(string externalId);
         void AddDirect(Infrastructure.Element entity);
+        void UpdateDirect(Infrastructure.Element entity);
     }
 
     public class TaskRepository : Repository<Infrastructure.Element>, ITaskRepository
@@ -405,6 +410,280 @@ SELECT
             };
         }
 
+        public Infrastructure.Element GetUserRootNoTracking(string userEmail)
+        {
+            if (string.IsNullOrWhiteSpace(userEmail))
+            {
+                return null;
+            }
+
+            if (_taskContext.Database.IsRelational())
+            {
+                return (from u in _taskContext.Element.AsNoTracking()
+                        join r in _taskContext.Element.AsNoTracking() on u.ParentId equals r.ElementId
+                        where u.Type == ElementType.User
+                           && u.Status != Status.Deleted
+                           && r.ParentId == null
+                           && u.Name == userEmail
+                        select u).SingleOrDefault();
+            }
+
+            var all = _taskContext.Element.AsNoTracking().ToList();
+            var rootIds = all.Where(e => e.ParentId == null).Select(e => e.ElementId).ToHashSet();
+            return all.SingleOrDefault(u =>
+                u.Type == ElementType.User &&
+                u.Status != Status.Deleted &&
+                u.ParentId.HasValue &&
+                rootIds.Contains(u.ParentId.Value) &&
+                string.Equals(u.Name, userEmail, StringComparison.OrdinalIgnoreCase));
+        }
+
+        public IQueryable<UserElementRow> BuildUserElementsSqlQuery(string userEmail)
+        {
+            return _taskContext.Database.SqlQuery<UserElementRow>($@"
+WITH UserTree AS (
+    SELECT
+        u.ElementId,
+        u.ParentId,
+        ISNULL(u.[Name], N'') AS [Name],
+        u.Details,
+        u.DetailsType,
+        u.InboxName,
+        u.ExternalId,
+        u.SourceUrl,
+        u.[Type],
+        u.[Status],
+        u.Created,
+        u.Initialization,
+        u.Started,
+        u.Finished,
+        CAST(N'' AS NVARCHAR(MAX)) AS [Path]
+    FROM [gt].[Element] u
+    INNER JOIN [gt].[Element] r ON u.ParentId = r.ElementId
+    WHERE u.[Name] = {userEmail}
+      AND u.[Type] = 4
+      AND u.[Status] <> 40
+      AND r.ParentId IS NULL
+
+    UNION ALL
+
+    SELECT
+        c.ElementId,
+        c.ParentId,
+        ISNULL(c.[Name], N'') AS [Name],
+        c.Details,
+        c.DetailsType,
+        c.InboxName,
+        c.ExternalId,
+        c.SourceUrl,
+        c.[Type],
+        c.[Status],
+        c.Created,
+        c.Initialization,
+        c.Started,
+        c.Finished,
+        CASE
+            WHEN LEN(ut.[Path]) = 0 THEN CAST(ISNULL(c.[Name], N'') AS NVARCHAR(MAX))
+            ELSE ut.[Path] + N' / ' + CAST(ISNULL(c.[Name], N'') AS NVARCHAR(MAX))
+        END AS [Path]
+    FROM [gt].[Element] c
+    INNER JOIN UserTree ut ON c.ParentId = ut.ElementId
+    WHERE c.[Status] <> 40
+)
+SELECT
+    ElementId,
+    ParentId,
+    [Name],
+    Details,
+    DetailsType,
+    InboxName,
+    ExternalId,
+    SourceUrl,
+    [Type],
+    [Status],
+    Created,
+    Initialization,
+    Started,
+    Finished,
+    CASE WHEN LEN([Path]) = 0 THEN [Name] ELSE [Path] END AS [Path]
+FROM UserTree");
+        }
+
+        public List<UserElementRow> GetAllNonDeletedElementsForUser(string userEmail)
+        {
+            if (string.IsNullOrWhiteSpace(userEmail))
+            {
+                return new List<UserElementRow>();
+            }
+
+            if (_taskContext.Database.IsRelational())
+            {
+                return BuildUserElementsSqlQuery(userEmail).AsEnumerable().ToList();
+            }
+
+            var allElements = _taskContext.Element.AsNoTracking().ToList();
+            var rootIds = allElements.Where(e => e.ParentId == null).Select(e => e.ElementId).ToHashSet();
+            var userRoot = allElements.SingleOrDefault(e =>
+                e.Type == ElementType.User &&
+                e.Status != Status.Deleted &&
+                e.ParentId.HasValue &&
+                rootIds.Contains(e.ParentId.Value) &&
+                string.Equals(e.Name, userEmail, StringComparison.OrdinalIgnoreCase));
+
+            if (userRoot == null)
+            {
+                return new List<UserElementRow>();
+            }
+
+            var childrenByParent = allElements
+                .Where(e => e.ParentId.HasValue && e.Status != Status.Deleted)
+                .GroupBy(e => e.ParentId.Value)
+                .ToDictionary(g => g.Key, g => g.ToList());
+
+            var results = new List<UserElementRow>();
+            var visited = new HashSet<int>();
+            var queue = new Queue<(Element Node, string Path)>();
+            queue.Enqueue((userRoot, string.Empty));
+
+            while (queue.Count > 0)
+            {
+                var (current, currentPath) = queue.Dequeue();
+                if (!visited.Add(current.ElementId))
+                {
+                    continue;
+                }
+
+                var nodeName = current.Name ?? string.Empty;
+                results.Add(new UserElementRow
+                {
+                    ElementId = current.ElementId,
+                    ParentId = current.ParentId,
+                    Name = nodeName,
+                    Details = current.Details,
+                    DetailsType = current.DetailsType,
+                    InboxName = current.InboxName,
+                    ExternalId = current.ExternalId,
+                    SourceUrl = current.SourceUrl,
+                    Type = (int)current.Type,
+                    Status = (int)current.Status,
+                    Created = current.Created,
+                    Initialization = current.Initialization,
+                    Started = current.Started,
+                    Finished = current.Finished,
+                    Path = string.IsNullOrEmpty(currentPath) ? nodeName : currentPath
+                });
+
+                if (childrenByParent.TryGetValue(current.ElementId, out var children))
+                {
+                    foreach (var child in children)
+                    {
+                        var childName = child.Name ?? string.Empty;
+                        var nextPath = string.IsNullOrEmpty(currentPath)
+                            ? childName
+                            : $"{currentPath} / {childName}";
+                        queue.Enqueue((child, nextPath));
+                    }
+                }
+            }
+
+            return results;
+        }
+
+        public UserElementRow GetElementWithPathForUser(int elementId, string userEmail)
+        {
+            var ownership = CheckOwnership(elementId, userEmail);
+            if (!ownership.IsOwned || ownership.HasDeletedAncestor)
+            {
+                return null;
+            }
+
+            var element = GetByIdNoTracking(elementId);
+            if (element == null || element.Status == Status.Deleted)
+            {
+                return null;
+            }
+
+            // Build path from top-level node under user root down to element
+            var segments = new List<string>();
+            var visited = new HashSet<int>();
+            var current = element;
+            while (current != null && visited.Add(current.ElementId))
+            {
+                if (current.Type == ElementType.User)
+                {
+                    break;
+                }
+                segments.Add(current.Name ?? string.Empty);
+                current = current.ParentId.HasValue ? GetByIdNoTracking(current.ParentId.Value) : null;
+            }
+            segments.Reverse();
+
+            return new UserElementRow
+            {
+                ElementId = element.ElementId,
+                ParentId = element.ParentId,
+                Name = element.Name ?? string.Empty,
+                Details = element.Details,
+                DetailsType = element.DetailsType,
+                InboxName = element.InboxName,
+                ExternalId = element.ExternalId,
+                SourceUrl = element.SourceUrl,
+                Type = (int)element.Type,
+                Status = (int)element.Status,
+                Created = element.Created,
+                Initialization = element.Initialization,
+                Started = element.Started,
+                Finished = element.Finished,
+                Path = segments.Count > 0 ? string.Join(" / ", segments) : (element.Name ?? string.Empty)
+            };
+        }
+
+        public IQueryable<int> BuildIsSelfOrDescendantSqlQuery(int candidateDescendantId, int ancestorId)
+        {
+            return _taskContext.Database.SqlQuery<int>($@"
+WITH Ancestors AS (
+    SELECT ElementId, ParentId
+    FROM [gt].[Element]
+    WHERE ElementId = {candidateDescendantId}
+
+    UNION ALL
+
+    SELECT p.ElementId, p.ParentId
+    FROM [gt].[Element] p
+    INNER JOIN Ancestors a ON p.ElementId = a.ParentId
+)
+SELECT CASE WHEN EXISTS (SELECT 1 FROM Ancestors WHERE ElementId = {ancestorId}) THEN 1 ELSE 0 END AS Value");
+        }
+
+        public bool IsSelfOrDescendant(int candidateDescendantId, int ancestorId)
+        {
+            if (candidateDescendantId == ancestorId)
+            {
+                return true;
+            }
+
+            if (_taskContext.Database.IsRelational())
+            {
+                return BuildIsSelfOrDescendantSqlQuery(candidateDescendantId, ancestorId)
+                    .AsEnumerable()
+                    .FirstOrDefault() == 1;
+            }
+
+            var byId = _taskContext.Element.AsNoTracking().ToDictionary(e => e.ElementId);
+            var visited = new HashSet<int>();
+            int? currentId = candidateDescendantId;
+            while (currentId.HasValue && visited.Add(currentId.Value))
+            {
+                if (currentId.Value == ancestorId)
+                {
+                    return true;
+                }
+                currentId = byId.TryGetValue(currentId.Value, out var node) ? node.ParentId : null;
+            }
+
+            return false;
+        }
+
         public Infrastructure.Element GetByIdNoTracking(int elementId)
         {
             return _taskContext.Element.AsNoTracking().SingleOrDefault(e => e.ElementId == elementId);
@@ -418,6 +697,18 @@ SELECT
         public void AddDirect(Infrastructure.Element entity)
         {
             _taskContext.Element.Add(entity);
+        }
+
+        public void UpdateDirect(Infrastructure.Element entity)
+        {
+            var tracked = _taskContext.ChangeTracker.Entries<Infrastructure.Element>()
+                .FirstOrDefault(e => e.Entity.ElementId == entity.ElementId);
+            if (tracked != null)
+            {
+                tracked.State = EntityState.Detached;
+            }
+
+            _taskContext.Element.Update(entity);
         }
     }
 }

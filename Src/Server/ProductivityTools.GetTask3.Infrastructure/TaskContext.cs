@@ -20,6 +20,10 @@ namespace ProductivityTools.GetTask3.Infrastructure
         public DbSet<Infrastructure.Element> Element { get; set; }
         public DbSet<Infrastructure.DefinedElementGroup> DefinedElementGroup { get; set; }
         public DbSet<Infrastructure.Tomato> Tomato { get; set; }
+        public DbSet<OAuthSigningKey> OAuthSigningKeys { get; set; }
+        public DbSet<OAuthClient> OAuthClients { get; set; }
+        public DbSet<OAuthAuthorizationCode> OAuthAuthorizationCodes { get; set; }
+        public DbSet<OAuthRefreshToken> OAuthRefreshTokens { get; set; }
         private DbSet<Ownership> Ownership { get; set; }
         //  public DbSet<Infrastructure.TomatoElement> TomatoItems { get; set; }
         //public DbSet<Domain.Tomato> Tomato { get; set; }
@@ -93,6 +97,22 @@ namespace ProductivityTools.GetTask3.Infrastructure
                 entity.Property(x => x.Created).HasDefaultValue(DateTime.Now);
                 entity.Ignore(x => x.Notifications);
             });
+
+            modelBuilder.Entity<OAuthSigningKey>()
+                .ToTable("OAuthSigningKey", "gt")
+                .HasKey(x => x.KeyId);
+
+            modelBuilder.Entity<OAuthClient>()
+                .ToTable("OAuthClient", "gt")
+                .HasKey(x => x.ClientId);
+
+            modelBuilder.Entity<OAuthAuthorizationCode>()
+                .ToTable("OAuthAuthorizationCode", "gt")
+                .HasKey(x => x.CodeHash);
+
+            modelBuilder.Entity<OAuthRefreshToken>()
+                .ToTable("OAuthRefreshToken", "gt")
+                .HasKey(x => x.TokenHash);
 
             //modelBuilder.Entity<Infrastructure.TomatoElement>()
             //    .HasKey(k => new { k.ElementId, k.TomatoId });
