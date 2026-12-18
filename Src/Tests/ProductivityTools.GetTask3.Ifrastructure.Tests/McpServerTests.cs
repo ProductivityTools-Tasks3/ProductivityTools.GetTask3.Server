@@ -840,7 +840,8 @@ namespace ProductivityTools.GetTask3.Ifrastructure.Tests
                     {
                         options.Stateless = true;
                     })
-                    .WithToolsFromAssembly(typeof(GetTaskMcpTools).Assembly);
+                    .WithToolsFromAssembly(typeof(GetTaskMcpTools).Assembly)
+                    .WithResourcesFromAssembly(typeof(GetTaskMcpResources).Assembly);
 
                 var app = builder.Build();
                 app.MapMcp("/mcp");
@@ -900,6 +901,7 @@ namespace ProductivityTools.GetTask3.Ifrastructure.Tests
                             "gettask_get_tree",
                             "gettask_list_inboxes",
                             "gettask_get_task",
+                            "gettask_open_task",
                             "gettask_search_tasks",
                             "gettask_get_last7days_stats",
                             "gettask_create_task",
@@ -956,6 +958,241 @@ namespace ProductivityTools.GetTask3.Ifrastructure.Tests
                 {
                     await app.StopAsync();
                     await app.DisposeAsync();
+                }
+            }
+        }
+
+        [TestMethod]
+        public async Task StreamableHttpMcpEndpoint_SupportsMcpAppResourceAndOpenTask()
+        {
+            var env = CreateEnvironment(UserA);
+            using (env.Context)
+            {
+                int taskId;
+                using (var created = JsonDocument.Parse(env.Tools.CreateTask(
+                    name: "Panel MCP App",
+                    inboxElementId: env.Ids.UserAInboxId,
+                    markdown: "## Notatka\n- Sprawdzić **aux_pane**")))
+                {
+                    taskId = created.RootElement.GetProperty("elementId").GetInt32();
+                }
+
+                var builder = WebApplication.CreateBuilder();
+                builder.WebHost.UseUrls("http://127.0.0.1:0");
+                builder.Services.AddSingleton<IConfiguration>(env.Configuration);
+                builder.Services.AddSingleton<IHttpContextAccessor, HttpContextAccessor>();
+                builder.Services.AddSingleton<ITaskQueries>(env.Queries);
+                builder.Services.AddSingleton<IGTaskCommands>(env.Commands);
+                builder.Services.AddScoped<IMcpUserContext, HttpContextMcpUserContext>();
+
+                builder.Services
+                    .AddMcpServer(options =>
+                    {
+                        options.ServerInfo = new Implementation
+                        {
+                            Name = "GetTask3",
+                            Version = "1.0.0"
+                        };
+                    })
+                    .WithHttpTransport(options =>
+                    {
+                        options.Stateless = true;
+                    })
+                    .WithToolsFromAssembly(typeof(GetTaskMcpTools).Assembly)
+                    .WithResourcesFromAssembly(typeof(GetTaskMcpResources).Assembly);
+
+                var app = builder.Build();
+                app.MapMcp("/mcp");
+                await app.StartAsync();
+
+                try
+                {
+                    var address = app.Services
+                        .GetRequiredService<IServer>()
+                        .Features
+                        .Get<IServerAddressesFeature>()
+                        .Addresses
+                        .First();
+
+                    using var client = new HttpClient { BaseAddress = new Uri(address) };
+
+                    // 1. initialize declares capabilities.resources
+                    var initJson = await SendMcpRequestAsync(client, new
+                    {
+                        jsonrpc = "2.0",
+                        id = 1,
+                        method = "initialize",
+                        @params = new
+                        {
+                            protocolVersion = "2025-03-26",
+                            capabilities = new { },
+                            clientInfo = new { name = "test-client", version = "1.0.0" }
+                        }
+                    });
+                    using (var doc = JsonDocument.Parse(initJson))
+                    {
+                        var caps = doc.RootElement.GetProperty("result").GetProperty("capabilities");
+                        Assert.IsTrue(caps.TryGetProperty("resources", out var resCap), $"Missing capabilities.resources: {initJson}");
+                        Assert.AreEqual(JsonValueKind.Object, resCap.ValueKind);
+                    }
+
+                    // 2. resources/list contains ui://gettask3/task-app.html with MIME and _meta
+                    var listResJson = await SendMcpRequestAsync(client, new
+                    {
+                        jsonrpc = "2.0",
+                        id = 2,
+                        method = "resources/list",
+                        @params = new { }
+                    });
+                    using (var doc = JsonDocument.Parse(listResJson))
+                    {
+                        var resources = doc.RootElement.GetProperty("result").GetProperty("resources").EnumerateArray().ToList();
+                        var appRes = resources.FirstOrDefault(r => r.GetProperty("uri").GetString() == GetTaskMcpResources.TaskAppResourceUri);
+                        Assert.AreEqual(JsonValueKind.Object, appRes.ValueKind, $"Missing UI resource in {listResJson}");
+                        Assert.AreEqual(GetTaskMcpResources.TaskAppMimeType, appRes.GetProperty("mimeType").GetString());
+                        Assert.IsFalse(appRes.GetProperty("_meta").GetProperty("ui").GetProperty("prefersBorder").GetBoolean());
+                    }
+
+                    // 3. resources/read returns self-contained HTML under 10 MiB
+                    var readResJson = await SendMcpRequestAsync(client, new
+                    {
+                        jsonrpc = "2.0",
+                        id = 3,
+                        method = "resources/read",
+                        @params = new { uri = GetTaskMcpResources.TaskAppResourceUri }
+                    });
+                    using (var doc = JsonDocument.Parse(readResJson))
+                    {
+                        var content = doc.RootElement.GetProperty("result").GetProperty("contents")[0];
+                        Assert.AreEqual(GetTaskMcpResources.TaskAppResourceUri, content.GetProperty("uri").GetString());
+                        Assert.AreEqual(GetTaskMcpResources.TaskAppMimeType, content.GetProperty("mimeType").GetString());
+                        var html = content.GetProperty("text").GetString();
+                        Assert.IsFalse(string.IsNullOrWhiteSpace(html));
+                        Assert.IsTrue(Encoding.UTF8.GetByteCount(html) < 10 * 1024 * 1024);
+                        Assert.IsTrue(html.Contains("ui/initialize"));
+                        Assert.IsTrue(html.Contains("ui/notifications/initialized"));
+                        Assert.IsTrue(html.Contains("ui/notifications/tool-result"));
+                        Assert.IsFalse(html.Contains("<script src="));
+                    }
+
+                    // 4. tools/list: gettask_open_task has expected _meta; gettask_get_task remains untouched
+                    var toolsJson = await SendMcpRequestAsync(client, new
+                    {
+                        jsonrpc = "2.0",
+                        id = 4,
+                        method = "tools/list",
+                        @params = new { }
+                    });
+                    using (var doc = JsonDocument.Parse(toolsJson))
+                    {
+                        var tools = doc.RootElement.GetProperty("result").GetProperty("tools").EnumerateArray().ToList();
+                        var openTool = tools.Single(t => t.GetProperty("name").GetString() == "gettask_open_task");
+                        var meta = openTool.GetProperty("_meta");
+                        Assert.AreEqual(
+                            GetTaskMcpResources.TaskAppResourceUri,
+                            meta.GetProperty("ui").GetProperty("resourceUri").GetString());
+                        var entrypoints = meta.GetProperty("com.google.antigravity/ui").GetProperty("entrypoints").EnumerateArray().ToList();
+                        Assert.AreEqual(1, entrypoints.Count);
+                        Assert.AreEqual("aux_pane", entrypoints[0].GetProperty("type").GetString());
+                        Assert.AreEqual("getTask3", entrypoints[0].GetProperty("title").GetString());
+                        Assert.IsTrue(entrypoints[0].GetProperty("hideFloatingComposer").GetBoolean());
+
+                        var getTool = tools.Single(t => t.GetProperty("name").GetString() == "gettask_get_task");
+                        Assert.IsFalse(
+                            getTool.TryGetProperty("_meta", out var getMeta) &&
+                            getMeta.ValueKind == JsonValueKind.Object &&
+                            getMeta.TryGetProperty("com.google.antigravity/ui", out _),
+                            "gettask_get_task must not declare an aux_pane entrypoint.");
+                    }
+
+                    // 5. tools/call gettask_open_task({}) returns empty state + inboxes
+                    var emptyCallJson = await SendMcpRequestAsync(client, new
+                    {
+                        jsonrpc = "2.0",
+                        id = 5,
+                        method = "tools/call",
+                        @params = new
+                        {
+                            name = "gettask_open_task",
+                            arguments = new { }
+                        }
+                    });
+                    using (var doc = JsonDocument.Parse(emptyCallJson))
+                    {
+                        var result = doc.RootElement.GetProperty("result");
+                        Assert.IsFalse(string.IsNullOrWhiteSpace(result.GetProperty("content")[0].GetProperty("text").GetString()));
+                        var sc = result.GetProperty("structuredContent");
+                        Assert.AreEqual("empty", sc.GetProperty("mode").GetString());
+                        Assert.AreEqual(JsonValueKind.Null, sc.GetProperty("task").ValueKind);
+                        Assert.AreEqual(1, sc.GetProperty("inboxes").GetArrayLength());
+                    }
+
+                    // 6. tools/call gettask_open_task({ elementId }) returns content + structuredContent matching task
+                    var taskCallJson = await SendMcpRequestAsync(client, new
+                    {
+                        jsonrpc = "2.0",
+                        id = 6,
+                        method = "tools/call",
+                        @params = new
+                        {
+                            name = "gettask_open_task",
+                            arguments = new { elementId = taskId }
+                        }
+                    });
+                    using (var doc = JsonDocument.Parse(taskCallJson))
+                    {
+                        var result = doc.RootElement.GetProperty("result");
+                        var text = result.GetProperty("content")[0].GetProperty("text").GetString();
+                        Assert.IsTrue(text.Contains(taskId.ToString()), text);
+                        Assert.IsTrue(text.Contains("Panel MCP App"), text);
+
+                        var sc = result.GetProperty("structuredContent");
+                        Assert.AreEqual("task", sc.GetProperty("mode").GetString());
+                        var task = sc.GetProperty("task");
+                        Assert.AreEqual(taskId, task.GetProperty("elementId").GetInt32());
+                        Assert.AreEqual("Panel MCP App", task.GetProperty("name").GetString());
+                        Assert.AreEqual("New", task.GetProperty("status").GetString());
+                        Assert.IsTrue(task.GetProperty("markdown").GetString().Contains("Sprawdzić **aux_pane**"));
+                    }
+                }
+                finally
+                {
+                    await app.StopAsync();
+                    await app.DisposeAsync();
+                }
+
+                // Ownership / missing guard directly on OpenTask
+                Assert.ThrowsException<KeyNotFoundException>(() => env.Tools.OpenTask(env.Ids.UserBTaskId));
+                Assert.ThrowsException<KeyNotFoundException>(() => env.Tools.OpenTask(999999));
+            }
+        }
+
+        [TestMethod]
+        public void GetTaskMcpResources_LoadsEmbeddedHtml_AndSupportsConfigOverride()
+        {
+            var embedded = GetTaskMcpResources.LoadTaskAppHtml();
+            Assert.IsFalse(string.IsNullOrWhiteSpace(embedded));
+            Assert.IsTrue(embedded.Contains("<!DOCTYPE html>"));
+
+            var tempFile = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"gettask3-app-{Guid.NewGuid():N}.html");
+            try
+            {
+                const string customHtml = "<!DOCTYPE html><html><body>override</body></html>";
+                System.IO.File.WriteAllText(tempFile, customHtml, Encoding.UTF8);
+                var config = new ConfigurationBuilder()
+                    .AddInMemoryCollection(new Dictionary<string, string>
+                    {
+                        [GetTaskMcpResources.TaskAppHtmlConfigKey] = tempFile
+                    })
+                    .Build();
+
+                Assert.AreEqual(customHtml, GetTaskMcpResources.LoadTaskAppHtml(config));
+            }
+            finally
+            {
+                if (System.IO.File.Exists(tempFile))
+                {
+                    System.IO.File.Delete(tempFile);
                 }
             }
         }

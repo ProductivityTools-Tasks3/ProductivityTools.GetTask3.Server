@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Configuration;
+using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 using ProductivityTools.GetTask3.API.OAuth;
 using ProductivityTools.GetTask3.App.Commands;
@@ -12,6 +13,7 @@ using System.ComponentModel;
 using System.Globalization;
 using System.Linq;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 
 namespace ProductivityTools.GetTask3.API.Mcp
@@ -73,6 +75,58 @@ namespace ProductivityTools.GetTask3.API.Mcp
         public string GetTask(
             [Description("The numeric elementId of the task or bag to read.")] int elementId)
         {
+            return JsonSerializer.Serialize(BuildTaskPayload(elementId), JsonOptions);
+        }
+
+        [McpServerTool(Name = "gettask_open_task", Title = "getTask3", ReadOnly = true, Idempotent = true)]
+        [Description("Opens a GetTask3 task in the interactive side pane, or opens the getTask3 search panel when elementId is omitted. Use this when the user wants to view or edit a task interactively; keep using gettask_get_task for background reads.")]
+        [McpMeta("ui", JsonValue = """{"resourceUri":"ui://gettask3/task-app.html"}""")]
+        [McpMeta("com.google.antigravity/ui", JsonValue = """{"entrypoints":[{"type":"aux_pane","title":"getTask3","hideFloatingComposer":true}]}""")]
+        public CallToolResult OpenTask(
+            [Description("Optional numeric elementId of the task or bag to open. Omit to open the search/empty view.")] int? elementId = null)
+        {
+            if (!elementId.HasValue)
+            {
+                _userContext.EnsureScope(OAuthConstants.ScopeRead);
+                var inboxes = _queries.GetInboxes(_userContext.GetUserEmail());
+                var emptyPayload = new JsonObject
+                {
+                    ["mode"] = "empty",
+                    ["task"] = null,
+                    ["inboxes"] = JsonSerializer.SerializeToNode(inboxes, JsonOptions)
+                };
+
+                var summary = inboxes.Count > 0
+                    ? $"Opened getTask3 panel (search view, {inboxes.Count} inbox(es) available)."
+                    : "Opened getTask3 panel (search view).";
+
+                return new CallToolResult
+                {
+                    Content = new List<ContentBlock> { new TextContentBlock { Text = summary } },
+                    StructuredContent = JsonSerializer.SerializeToElement(emptyPayload)
+                };
+            }
+
+            var task = BuildTaskPayload(elementId.Value);
+            var taskPayload = new JsonObject
+            {
+                ["mode"] = "task",
+                ["task"] = JsonSerializer.SerializeToNode(task, JsonOptions)
+            };
+
+            var location = string.IsNullOrWhiteSpace(task.Path) ? task.Name : task.Path;
+            return new CallToolResult
+            {
+                Content = new List<ContentBlock>
+                {
+                    new TextContentBlock { Text = $"Opened task #{task.ElementId}: \"{task.Name}\" ({task.Status}, {location})." }
+                },
+                StructuredContent = JsonSerializer.SerializeToElement(taskPayload)
+            };
+        }
+
+        private TaskDetailsPayload BuildTaskPayload(int elementId)
+        {
             _userContext.EnsureScope(OAuthConstants.ScopeRead);
             var row = _queries.GetElementForUser(elementId, _userContext.GetUserEmail());
             if (row == null)
@@ -80,24 +134,43 @@ namespace ProductivityTools.GetTask3.API.Mcp
                 throw new KeyNotFoundException($"Element {elementId} was not found.");
             }
 
-            return JsonSerializer.Serialize(new
+            return new TaskDetailsPayload
             {
-                elementId = row.ElementId,
-                parentId = row.ParentId,
-                path = row.Path,
-                name = row.Name,
-                type = ((ElementType)row.Type).ToString(),
-                status = ((Status)row.Status).ToString(),
-                inboxName = string.IsNullOrWhiteSpace(row.InboxName) ? null : row.InboxName.Trim(),
-                created = row.Created,
-                initialization = row.Initialization,
-                started = row.Started,
-                finished = row.Finished,
-                externalId = row.ExternalId,
-                sourceUrl = row.SourceUrl,
-                url = BuildTaskUrl(row.ElementId),
-                markdown = SlateMarkdownConverter.ToMarkdown(row.Details, row.Name)
-            }, JsonOptions);
+                ElementId = row.ElementId,
+                ParentId = row.ParentId,
+                Path = row.Path,
+                Name = row.Name,
+                Type = ((ElementType)row.Type).ToString(),
+                Status = ((Status)row.Status).ToString(),
+                InboxName = string.IsNullOrWhiteSpace(row.InboxName) ? null : row.InboxName.Trim(),
+                Created = row.Created,
+                Initialization = row.Initialization,
+                Started = row.Started,
+                Finished = row.Finished,
+                ExternalId = row.ExternalId,
+                SourceUrl = row.SourceUrl,
+                Url = BuildTaskUrl(row.ElementId),
+                Markdown = SlateMarkdownConverter.ToMarkdown(row.Details, row.Name)
+            };
+        }
+
+        private sealed class TaskDetailsPayload
+        {
+            public int ElementId { get; set; }
+            public int? ParentId { get; set; }
+            public string Path { get; set; }
+            public string Name { get; set; }
+            public string Type { get; set; }
+            public string Status { get; set; }
+            public string InboxName { get; set; }
+            public DateTime Created { get; set; }
+            public DateTime? Initialization { get; set; }
+            public DateTime? Started { get; set; }
+            public DateTime? Finished { get; set; }
+            public string ExternalId { get; set; }
+            public string SourceUrl { get; set; }
+            public string Url { get; set; }
+            public string Markdown { get; set; }
         }
 
         [McpServerTool(Name = "gettask_search_tasks", ReadOnly = true, Idempotent = true)]

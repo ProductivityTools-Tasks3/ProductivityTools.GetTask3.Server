@@ -163,7 +163,8 @@ namespace ProductivityTools.GetTask3.API
             {
                 options.Stateless = true;
             })
-            .WithToolsFromAssembly();
+            .WithToolsFromAssembly()
+            .WithResourcesFromAssembly();
 
             IdentityModelEventSource.ShowPII = true;
             services.AddControllers();
