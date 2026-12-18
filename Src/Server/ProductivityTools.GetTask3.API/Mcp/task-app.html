@@ -115,6 +115,12 @@
       height: 100%;
       min-height: 100vh;
       max-width: 100%;
+      overflow: hidden;
+    }
+
+    :root[data-surface="inline"] .app {
+      border: 1px solid var(--color-border-secondary, var(--fb-border-secondary));
+      border-radius: 8px;
     }
 
     .topbar {
@@ -145,12 +151,17 @@
 
     .main {
       flex: 1 1 auto;
+      min-height: 0;
       overflow-y: auto;
       overflow-x: hidden;
       padding: 12px;
       display: flex;
       flex-direction: column;
       gap: 12px;
+    }
+
+    .main > * {
+      flex-shrink: 0;
     }
 
     .footer {
@@ -312,6 +323,12 @@
     }
 
     /* Task View */
+    #taskView {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
     .task-header {
       display: flex;
       flex-direction: column;
@@ -668,7 +685,7 @@
 </head>
 <body>
   <div class="app">
-    <header class="topbar">
+    <header class="topbar" id="topbar">
       <div class="topbar-left">
         <button type="button" id="btnBack" class="btn-ghost hidden" title="Wróć do wyszukiwania">← Szukaj</button>
         <span class="brand" id="brandTitle">getTask3</span>
@@ -893,6 +910,8 @@
       // ---- DOM refs ----
       const $ = (id) => document.getElementById(id);
       const els = {
+        topbar: $("topbar"),
+        main: $("main"),
         btnBack: $("btnBack"),
         brandTitle: $("brandTitle"),
         btnContext: $("btnContext"),
@@ -960,6 +979,61 @@
             }
           }
         }
+        const maxH = state.hostContext && state.hostContext.containerDimensions && state.hostContext.containerDimensions.maxHeight;
+        if (typeof maxH === "number" && maxH > 0) {
+          root.setAttribute("data-surface", "inline");
+        } else if (ctx.displayMode && ctx.displayMode !== "inline") {
+          root.removeAttribute("data-surface");
+        }
+        scheduleReportSize();
+      }
+
+      // ---- Inline iframe auto-sizing (SEP-1865) ----
+      let lastReportedHeight = 0;
+      let sizeRaf = null;
+
+      function measureDesiredHeight() {
+        const topH = els.topbar && !els.topbar.classList.contains("hidden") ? els.topbar.offsetHeight : 0;
+        const footH = els.appendFooter && !els.appendFooter.classList.contains("hidden") ? els.appendFooter.offsetHeight : 0;
+        const mainStyle = window.getComputedStyle(els.main);
+        const padV = (parseFloat(mainStyle.paddingTop) || 0) + (parseFloat(mainStyle.paddingBottom) || 0);
+        const gap = parseFloat(mainStyle.rowGap || mainStyle.gap) || 0;
+        let visibleCount = 0;
+        let childrenH = 0;
+        for (const child of els.main.children) {
+          if (child.classList.contains("hidden")) continue;
+          const rect = child.getBoundingClientRect();
+          if (rect.height > 0) {
+            childrenH += rect.height;
+            visibleCount++;
+          }
+        }
+        const gapsH = visibleCount > 1 ? gap * (visibleCount - 1) : 0;
+        const borderV = document.documentElement.getAttribute("data-surface") === "inline" ? 2 : 0;
+        const raw = Math.ceil(topH + padV + childrenH + gapsH + footH + borderV);
+        const maxH = (state.hostContext && state.hostContext.containerDimensions && typeof state.hostContext.containerDimensions.maxHeight === "number")
+          ? state.hostContext.containerDimensions.maxHeight
+          : 800;
+        return Math.max(180, Math.min(raw, maxH));
+      }
+
+      function scheduleReportSize() {
+        if (sizeRaf !== null) return;
+        sizeRaf = window.requestAnimationFrame(() => {
+          sizeRaf = null;
+          const height = measureDesiredHeight();
+          if (Math.abs(height - lastReportedHeight) >= 2) {
+            lastReportedHeight = height;
+            rpcNotify("ui/notifications/size-changed", { height });
+          }
+        });
+      }
+
+      if (typeof ResizeObserver === "function") {
+        const ro = new ResizeObserver(() => scheduleReportSize());
+        [els.topbar, els.appendFooter, els.errorBanner, els.loadingView, els.searchView, els.taskView].forEach((el) => {
+          if (el) ro.observe(el);
+        });
       }
 
       // ---- Helpers ----
@@ -968,11 +1042,13 @@
         state.lastRetry = typeof retryFn === "function" ? retryFn : null;
         els.btnRetry.classList.toggle("hidden", !state.lastRetry);
         els.errorBanner.classList.remove("hidden");
+        scheduleReportSize();
       }
 
       function clearError() {
         els.errorBanner.classList.add("hidden");
         state.lastRetry = null;
+        scheduleReportSize();
       }
 
       function showToast(message) {
@@ -994,6 +1070,7 @@
       }
 
       function setView(view, loadingMsg) {
+        const prevView = state.view;
         state.view = view;
         els.loadingView.classList.toggle("hidden", view !== "loading");
         els.searchView.classList.toggle("hidden", view !== "search");
@@ -1006,6 +1083,8 @@
         const showAppend = view === "task" && state.task && !state.editing && state.task.status !== "Deleted";
         els.appendFooter.classList.toggle("hidden", !showAppend);
         if (loadingMsg) els.loadingText.textContent = loadingMsg;
+        if (prevView !== view && els.main) els.main.scrollTop = 0;
+        scheduleReportSize();
       }
 
       function escapeHtml(str) {
@@ -1240,7 +1319,9 @@
           return;
         }
 
+        const prevId = state.currentElementId;
         state.currentElementId = t.elementId;
+        if (prevId !== t.elementId && els.main) els.main.scrollTop = 0;
         clearError();
 
         if (t.path) {
@@ -1708,6 +1789,7 @@
           els.delayDateInput.value = toIsoDateOffset(1);
         }
         els.delayPanel.classList.toggle("hidden", !state.delayOpen);
+        scheduleReportSize();
       });
 
       els.delayPanel.querySelectorAll(".delay-quick").forEach((btn) => {
@@ -1727,6 +1809,7 @@
       els.btnDelayCancel.addEventListener("click", () => {
         state.delayOpen = false;
         els.delayPanel.classList.add("hidden");
+        scheduleReportSize();
       });
 
       els.btnEdit.addEventListener("click", () => {
@@ -1871,6 +1954,7 @@
             applyHostContext(res.hostContext);
           }
           rpcNotify("ui/notifications/initialized", {});
+          scheduleReportSize();
           // Wait briefly for host's tool-input/tool-result to avoid flashing the empty search view.
           if (state.view === "task") {
             setView("task");
